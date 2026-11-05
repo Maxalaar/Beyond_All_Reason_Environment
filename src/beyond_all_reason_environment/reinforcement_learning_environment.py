@@ -512,11 +512,13 @@ def team_reward(
     reward += weights.kill * (enemies_before - enemies_after) / max(initial_enemies, 1)
     enemies_defeated_before = side_defeated(list(before.values()), enemy_teams, scenario)
     enemies_defeated = side_defeated(list(after.values()), enemy_teams, scenario)
+    allies_defeated_before = side_defeated(list(before.values()), ally_teams, scenario)
     allies_defeated = side_defeated(list(after.values()), ally_teams, scenario)
     # Both sides defeated in the same step is a draw: neither victory nor defeat.
     if enemies_defeated and not enemies_defeated_before and not allies_defeated:
         reward += weights.victory
-    elif allies_defeated and not enemies_defeated:
+    # Once only: an alliance out of a game that goes on between others is still paid until the end.
+    elif allies_defeated and not allies_defeated_before and not enemies_defeated:
         reward += weights.defeat
     return float(reward)
 
@@ -819,7 +821,7 @@ class ReinforcementLearningEnvironment:
         merge_commands(raw)
         return raw
 
-    def _observations(self, raw: dict) -> dict[str, dict[str, np.ndarray]]:
+    def _observations(self, raw: dict, agents: list[str]) -> dict[str, dict[str, np.ndarray]]:
         resolution = self.configuration.observation.terrain_resolution
         # Terrain with the visibility of each alliance that has agents, shared by its agents.
         terrains = {
@@ -831,7 +833,7 @@ class ReinforcementLearningEnvironment:
         }
         observations = {}
         for index, agent in enumerate(self.possible_agents):
-            if agent in self.agents:
+            if agent in agents:
                 observation = encode_observation(
                     raw,
                     self._agent_unit_ids[agent],
@@ -898,9 +900,14 @@ class ReinforcementLearningEnvironment:
         self._previous = raw
         self.agents = list(self.possible_agents)
         infos = {agent: self._information(raw, self._allyteam_of(agent)) for agent in self.agents}
-        return self._observations(raw), infos
+        return self._observations(raw, self.agents), infos
 
     def step(self, actions: dict[str, dict]):
+        """One decision. An alliance wins or loses together: every agent of possible_agents has its alliance's reward
+        at every step, also once its unit is dead. A dead unit leaves ``agents`` and has no observation, so no action,
+        but it is neither terminated nor truncated before the end of the episode, whose last step gives every agent
+        its observation, reward and end. A multi-agent library thus adds what a dead agent earned to its last action.
+        """
         if not self.agents:
             raise RuntimeError("The episode is over: call reset().")
         orders = []
@@ -933,10 +940,16 @@ class ReinforcementLearningEnvironment:
         episode_over = sum(not side_defeated(raw["units"], self._teams_of(a), scenario) for a in alliances) <= 1
         time_over = raw["episode_frame"] >= self.configuration.game.scenario.maximum_game_frames
 
-        observations = self._observations(raw)
-        rewards = {agent: rewards_by_allyteam[self._allyteam_of(agent)] for agent in self.agents}
-        terminations = {agent: self._agent_unit_ids[agent] not in alive_units or episode_over for agent in self.agents}
-        truncations = {agent: time_over and not terminations[agent] for agent in self.agents}
-        infos = {agent: self._information(raw, self._allyteam_of(agent)) for agent in self.agents}
-        self.agents = [agent for agent in self.agents if not (terminations[agent] or truncations[agent])]
+        still_playing = [agent for agent in self.agents if self._agent_unit_ids[agent] in alive_units]
+        # No agent left to decide also ends it, even if scripted alliances could fight on.
+        terminated = episode_over or not still_playing
+        over = terminated or time_over
+        reporting = self.possible_agents if over else still_playing
+
+        observations = self._observations(raw, reporting)
+        rewards = {agent: rewards_by_allyteam[self._allyteam_of(agent)] for agent in self.possible_agents}
+        terminations = dict.fromkeys(self.possible_agents, terminated)
+        truncations = dict.fromkeys(self.possible_agents, time_over and not terminated)
+        infos = {agent: self._information(raw, self._allyteam_of(agent)) for agent in reporting}
+        self.agents = [] if over else still_playing
         return observations, rewards, terminations, truncations, infos

@@ -400,6 +400,60 @@ def test_the_side_that_loses_its_commander_loses_whatever_it_has_left():
     assert not side_defeated(after["units"], {1}, replace(scenario, commander_death_ends_game=False))
 
 
+def _environment_at_step(configuration, first_raw, agent_unit_ids, monkeypatch, next_raw):
+    """The environment in the middle of an episode, without an engine: its next step receives ``next_raw``."""
+    environment = ReinforcementLearningEnvironment(configuration)
+    environment.agents = list(environment.possible_agents)
+    environment._agent_unit_ids = agent_unit_ids
+    environment._previous = first_raw
+    environment._initial = {0: (1.0, 1.0, 1), 1: (1.0, 1.0, 1)}
+    monkeypatch.setattr(environment, "_send", lambda message: None)
+    monkeypatch.setattr(environment, "_receive_observation", lambda: next_raw)
+    monkeypatch.setattr(environment, "_observations", lambda raw, agents: dict.fromkeys(agents, "observation"))
+    return environment
+
+
+def test_a_whole_team_wins_or_loses_together_also_its_dead_units(monkeypatch):
+    terminal_only = RewardWeights(damage_dealt=0.0, damage_received=0.0, kill=0.0)
+    configuration = environment_configuration(combined_arms_commander_arena, [Agent(), Agent()], rewards=terminal_only)
+    commanders = [unit(1, 0, 0.1, 0.5, health=3700.0), unit(2, 1, 0.9, 0.5, health=3700.0)]
+    commanders[0]["unit"] = commanders[1]["unit"] = "armcom"
+    pawns = [unit(3 + team, team, 0.5, 0.5) for team in (0, 1)]
+    start = raw_observation([*commanders, *pawns])
+    # team0_unit_0 and team1_unit_0 are the commanders; the other agents have the Pawns or spare identifiers.
+    identifiers = {}
+    environment = ReinforcementLearningEnvironment(configuration)
+    for agent in environment.possible_agents:
+        team, rank = int(agent[4]), int(agent.rsplit("_", 1)[1])
+        identifiers[agent] = team + 1 if rank == 0 else 3 + team if rank == 1 else 100 + 100 * team + rank
+    survivors = [agent for agent, identifier in identifiers.items() if identifier < 100]
+
+    # A first step: the units without a real identifier are dead, the game goes on.
+    environment = _environment_at_step(configuration, start, identifiers, monkeypatch, raw_observation(start["units"]))
+    observations, rewards, terminations, truncations, informations = environment.step({})
+    assert set(environment.agents) == set(survivors) == set(observations) == set(informations)
+    assert set(rewards) == set(environment.possible_agents) and not any(rewards.values())
+    assert not any(terminations.values()) and not any(truncations.values())
+
+    # The enemy commander dies: every agent has its team's reward and the end of the episode, also the dead ones.
+    end = raw_observation([commanders[0], *pawns])
+    monkeypatch.setattr(environment, "_receive_observation", lambda: end)
+    observations, rewards, terminations, truncations, _ = environment.step({})
+    assert environment.agents == []
+    assert set(observations) == set(environment.possible_agents) and all(terminations.values())
+    assert not any(truncations.values())
+    for agent, reward in rewards.items():
+        assert reward == (terminal_only.victory if agent.startswith("team0") else terminal_only.defeat)
+
+
+def test_the_defeat_is_paid_once_to_an_alliance_out_of_a_game_that_goes_on():
+    terminal_only = RewardWeights(damage_dealt=0.0, damage_received=0.0, kill=0.0)
+    configuration = environment_configuration(rewards=terminal_only)
+    fighting = raw_observation([unit(2, 1, 0.5, 0.5), unit(3, 1, 0.6, 0.5)])
+    reward = team_reward(fighting, fighting, 740.0, 370.0, 2, configuration, ally_teams={0})
+    assert reward == 0.0
+
+
 def test_commander_death_ends_game_needs_a_commander_in_every_alliance():
     with pytest.raises(ValueError, match="commander in every alliance"):
         replace(five_versus_five, commander_death_ends_game=True)
