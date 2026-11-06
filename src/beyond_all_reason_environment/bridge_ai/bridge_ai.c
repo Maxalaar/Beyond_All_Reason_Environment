@@ -43,9 +43,16 @@
 
 #define SQUARE_SIZE       8
 #define FIRST_FRAME       30   /* wait for game setup before contacting Python */
-#define MAX_UNITS         512
-#define OBS_BUF           131072
-#define LINE_BUF          65536
+#define MAX_UNITS         32000 /* the engine's limit (MAX_UNITS in Sim/Misc/GlobalConstants.h) */
+#define MAX_UNIT_TYPES    4096
+#define RECEIVE_CHUNK     65536
+
+/* A text that grows as needed: nothing the bridge sends or receives has a maximum size. */
+typedef struct {
+    char  *data;
+    size_t length;
+    size_t capacity;
+} Buffer;
 
 /* ---- Global state -------------------------------------------------------- */
 
@@ -55,9 +62,9 @@ static int ai_id = -1;
 /* TCP */
 static int sock_fd = -1;
 /* Simple line reader state */
-static char recv_buf[LINE_BUF];
-static int  recv_start = 0;
-static int  recv_end   = 0;
+static Buffer recv_buffer;
+static size_t recv_start = 0;
+static size_t recv_end   = 0;
 
 /* Config from AI options */
 static int port              = 0;
@@ -88,17 +95,16 @@ static int next_decision_frame = -1;
 static int pending_reset_obs   = 0;
 
 /* Unit IDs returned by the gadget after reset (comma-separated) */
-static char spawned_units[4096] = "";
+static Buffer spawned_units;
 
 /* Current order of every unit, from the gadget: "<unit>,<command>,<x>,<z>;..." */
-static char commands[OBS_BUF];
+static Buffer commands;
 
 /* Observation write buffer */
-static char obs[OBS_BUF];
-static int  obs_len;
+static Buffer obs;
 
 /* Receive line buffer */
-static char line[LINE_BUF];
+static Buffer line;
 
 /* ---- Logging ------------------------------------------------------------- */
 
@@ -106,27 +112,59 @@ static void log_msg(const char *msg) {
     cb->Log_log(ai_id, msg);
 }
 
+/* What the bridge cannot go on without: the engine stops, and Python reports its log. */
+static void fatal(const char *msg) {
+    log_msg(msg);
+    abort();
+}
+
+/* ---- Buffers ------------------------------------------------------------- */
+
+/* Room for ``extra`` more characters and the final '\0'. */
+static void buffer_reserve(Buffer *buffer, size_t extra) {
+    size_t needed = buffer->length + extra + 1;
+    if (needed <= buffer->capacity) return;
+    size_t capacity = buffer->capacity ? buffer->capacity : RECEIVE_CHUNK;
+    while (capacity < needed) capacity *= 2;
+    char *data = (char *)realloc(buffer->data, capacity);
+    if (!data) fatal("[BridgeAI] out of memory");
+    buffer->data = data;
+    buffer->capacity = capacity;
+}
+
+static void buffer_clear(Buffer *buffer) {
+    buffer_reserve(buffer, 0);
+    buffer->length = 0;
+    buffer->data[0] = '\0';
+}
+
+static void buffer_append(Buffer *buffer, const char *text, size_t length) {
+    buffer_reserve(buffer, length);
+    memcpy(buffer->data + buffer->length, text, length);
+    buffer->length += length;
+    buffer->data[buffer->length] = '\0';
+}
+
+static void buffer_format(Buffer *buffer, const char *fmt, ...) {
+    va_list ap, measure;
+    va_start(ap, fmt);
+    va_copy(measure, ap);
+    int length = vsnprintf(NULL, 0, fmt, measure);
+    va_end(measure);
+    if (length < 0) fatal("[BridgeAI] cannot format a message");
+    buffer_reserve(buffer, (size_t)length);
+    vsnprintf(buffer->data + buffer->length, (size_t)length + 1, fmt, ap);
+    va_end(ap);
+    buffer->length += (size_t)length;
+}
+
 /* ---- JSON write helpers -------------------------------------------------- */
 
-static void obs_reset(void) { obs_len = 0; }
+static void obs_reset(void) { buffer_clear(&obs); }
 
-static void obs_str(const char *s) {
-    int n = (int)strlen(s);
-    if (obs_len + n < OBS_BUF - 1) {
-        memcpy(obs + obs_len, s, n);
-        obs_len += n;
-    }
-}
+static void obs_str(const char *s) { buffer_append(&obs, s, strlen(s)); }
 
-static void obs_printf(const char *fmt, ...) {
-    /* Room for the observation header, which carries spawned_units (up to 4096 characters). */
-    char tmp[8192];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(tmp, sizeof(tmp), fmt, ap);
-    va_end(ap);
-    obs_str(tmp);
-}
+#define obs_printf(...) buffer_format(&obs, __VA_ARGS__)
 
 /* ---- JSON read helpers --------------------------------------------------- */
 
@@ -195,39 +233,46 @@ static int tcp_connect(int p) {
     return 1;
 }
 
-static void tcp_send(void) {
-    obs[obs_len++] = '\n';
-    obs[obs_len] = '\0';
-    send(sock_fd, obs, obs_len, 0);
+/* A long message may leave in several sends. */
+static void send_all(const char *data, size_t length) {
+    while (length > 0) {
+        ssize_t sent = send(sock_fd, data, length, 0);
+        if (sent <= 0) return; /* the connection is lost: the next read says so */
+        data += sent;
+        length -= (size_t)sent;
+    }
 }
 
-/* Read one newline-terminated line into line[]. Returns 1 on success. */
+static void tcp_send(void) {
+    buffer_append(&obs, "\n", 1);
+    send_all(obs.data, obs.length);
+}
+
+/* Read one newline-terminated line into line. Returns 1 on success. */
 static int tcp_recv(void) {
-    int out = 0;
+    size_t scanned = recv_start;
     while (1) {
         /* Scan buffered data for newline */
-        for (int i = recv_start; i < recv_end; i++) {
-            if (recv_buf[i] == '\n') {
-                int len = i - recv_start;
-                if (len > LINE_BUF - 1) len = LINE_BUF - 1;
-                memcpy(line, recv_buf + recv_start, len);
-                line[len] = '\0';
-                recv_start = i + 1;
-                return 1;
-            }
+        const char *newline = (recv_end > scanned) ? memchr(recv_buffer.data + scanned, '\n', recv_end - scanned) : NULL;
+        if (newline) {
+            size_t length = (size_t)(newline - (recv_buffer.data + recv_start));
+            buffer_clear(&line);
+            buffer_append(&line, recv_buffer.data + recv_start, length);
+            recv_start += length + 1;
+            return 1;
         }
-        /* No newline yet — compact and read more */
-        int remaining = recv_end - recv_start;
+        /* No newline yet: compact and read more */
+        size_t remaining = recv_end - recv_start;
+        recv_buffer.length = 0;
+        buffer_reserve(&recv_buffer, remaining + RECEIVE_CHUNK);
         if (remaining > 0)
-            memmove(recv_buf, recv_buf + recv_start, remaining);
+            memmove(recv_buffer.data, recv_buffer.data + recv_start, remaining);
         recv_start = 0;
         recv_end   = remaining;
-        int n = (int)recv(sock_fd, recv_buf + recv_end,
-                          sizeof(recv_buf) - recv_end - 1, 0);
+        scanned    = remaining;
+        ssize_t n = recv(sock_fd, recv_buffer.data + recv_end, RECEIVE_CHUNK, 0);
         if (n <= 0) return 0;
-        recv_end += n;
-        recv_buf[recv_end] = '\0';
-        (void)out;
+        recv_end += (size_t)n;
     }
 }
 
@@ -263,26 +308,24 @@ static void call_gadget(const char *message, char *response) {
     cb->Engine_handleCommand(ai_id, COMMAND_TO_ID_ENGINE, -1, COMMAND_CALL_LUA_RULES, &lcmd);
 }
 
-/* Fill commands[] with the current order of every unit, asking the gadget in chunks ("<next>|<entries>"). */
-static void read_commands(void) {
+/* An answer too long for one response, asked of the gadget in chunks ("<next index>|<entries>", next -1 at the end):
+ * the entries joined by separator. */
+static void read_chunks(const char *request, char separator, Buffer *result) {
     char message[64];
     char response[MAX_RESPONSE_SIZE];
-    int length = 0;
     int next = 0;
-    commands[0] = '\0';
+    buffer_clear(result);
     while (next >= 0) {
-        snprintf(message, sizeof(message), "rl_commands|%d", next);
+        snprintf(message, sizeof(message), "%s|%d", request, next);
         call_gadget(message, response);
         char *entries = strchr(response, '|');
         next = atoi(response);
         if (!entries) break;
         entries++;
-        int n = (int)strlen(entries);
-        if (n > 0 && length + n + 2 < (int)sizeof(commands)) {
-            if (length > 0) commands[length++] = ';';
-            memcpy(commands + length, entries, n);
-            length += n;
-            commands[length] = '\0';
+        size_t n = strlen(entries);
+        if (n > 0) {
+            if (result->length > 0) buffer_append(result, &separator, 1);
+            buffer_append(result, entries, n);
         }
     }
 }
@@ -389,7 +432,7 @@ static void send_terrain(void) {
         }
     }
     pos += snprintf(buf + pos, buf_size - pos, "]}\n");
-    send(sock_fd, buf, pos, 0);
+    send_all(buf, (size_t)pos);
     free(buf);
     free(heights);
 }
@@ -398,8 +441,8 @@ static void send_terrain(void) {
 
 static void send_observation(int frame, int frames_since_prev) {
     /* Collect all units: this alliance's (own team included) and the enemies' */
-    int own_ids[MAX_UNITS],   n_own   = 0;
-    int enemy_ids[MAX_UNITS], n_enemy = 0;
+    static int own_ids[MAX_UNITS], enemy_ids[MAX_UNITS];
+    int n_own, n_enemy;
     n_own   = cb->getFriendlyUnits(ai_id, own_ids,   MAX_UNITS);
     n_enemy = cb->getEnemyUnits(ai_id, enemy_ids, MAX_UNITS);
     if (n_own   < 0) n_own   = 0;
@@ -413,9 +456,9 @@ static void send_observation(int frame, int frames_since_prev) {
         "\"units\":[",
         episode, frame,
         frame - episode_start_frame, frames_since_prev,
-        spawned_units
+        spawned_units.data
     );
-    spawned_units[0] = '\0'; /* clear after first observation */
+    buffer_clear(&spawned_units); /* clear after first observation */
 
     /* Allied units first, then enemies */
     for (int i = 0; i < n_own; i++) {
@@ -431,8 +474,7 @@ static void send_observation(int frame, int frames_since_prev) {
     obs_str("],\"unit_types\":{");
 
     /* Collect unique unit defs */
-    int seen_defs[64];
-    const char *seen_names[64];
+    static int seen_defs[MAX_UNIT_TYPES];
     int n_seen = 0;
     int first = 1;
     for (int pass = 0; pass < 2; pass++) {
@@ -446,18 +488,18 @@ static void send_observation(int frame, int frames_since_prev) {
             for (int j = 0; j < n_seen; j++) {
                 if (seen_defs[j] == def_id) { already = 1; break; }
             }
-            if (!already && n_seen < 64) {
-                seen_defs[n_seen]  = def_id;
-                seen_names[n_seen] = name;
+            if (!already) {
+                if (n_seen == MAX_UNIT_TYPES) fatal("[BridgeAI] too many unit types");
+                seen_defs[n_seen] = def_id;
                 n_seen++;
                 append_unit_type(def_id, name, &first);
             }
         }
     }
     /* Current orders, from the gadget */
-    read_commands();
+    read_chunks("rl_commands", ';', &commands);
     obs_str("},\"commands\":\"");
-    obs_str(commands);
+    obs_str(commands.data);
     obs_str("\"}");
     tcp_send();
 }
@@ -466,37 +508,33 @@ static void send_observation(int frame, int frames_since_prev) {
 
 static void apply_actions(void) {
     /* {"type":"actions","orders":"<unit>,<command>,<x>,<z>;..."}: the gadget gives every order. */
-    static char orders[LINE_BUF];
-    static char message[LINE_BUF + 64];
+    static const char key[] = "\"orders\":\"";
+    static Buffer message;
     char response[MAX_RESPONSE_SIZE];
-    if (!jstr(line, "orders", orders, sizeof(orders)) || orders[0] == '\0') return;
-    snprintf(message, sizeof(message), "rl_actions|%g|%s", snap_radius, orders);
-    call_gadget(message, response);
+    const char *orders = strstr(line.data, key);
+    if (!orders) return;
+    orders += sizeof(key) - 1;
+    const char *end = strchr(orders, '"');
+    if (!end || end == orders) return;
+    buffer_clear(&message);
+    buffer_format(&message, "rl_actions|%g|", snap_radius);
+    buffer_append(&message, orders, (size_t)(end - orders));
+    call_gadget(message.data, response);
 }
 
 /* ---- Reset --------------------------------------------------------------- */
 
 /* Call the synced gadget to reset the scenario. The gadget destroys/spawns
- * units and returns the spawned unit IDs as a comma-separated string. */
+ * units; the spawned unit IDs are then asked of it, comma-separated. */
 static void call_gadget_reset(const char *reset_json) {
     /* Build the message: "rl_reset|episode|team,unit,x,z;...|fire0,move0,fire1,move1,..." */
-    char msg[4096];
+    static Buffer msg;
     int ep = jint(reset_json, "episode", 0);
     episode = ep;
-
-    /* States: two per allyteam (fire, move; -1 keeps the unit's default), copied as they are. */
-    char states_str[256] = "";
-    const char *states_arr = jarray_start(reset_json, "states");
-    if (states_arr) {
-        const char *states_end = strchr(states_arr, ']');
-        int length = states_end ? (int)(states_end - states_arr) : 0;
-        if (length >= (int)sizeof(states_str)) length = (int)sizeof(states_str) - 1;
-        memcpy(states_str, states_arr, length);
-        states_str[length] = '\0';
-    }
+    buffer_clear(&msg);
+    buffer_format(&msg, "rl_reset|%d|", ep);
 
     /* Spawns */
-    char spawns_str[2048] = "";
     const char *arr = jarray_start(reset_json, "spawns");
     if (arr) {
         const char *p = arr;
@@ -507,37 +545,36 @@ static void call_gadget_reset(const char *reset_json) {
             const char *obj_end = skip_object(p);
             char obj[256];
             int olen = (int)(obj_end - p);
-            if (olen < (int)sizeof(obj)) {
-                memcpy(obj, p, olen); obj[olen] = '\0';
-                int team = jint(obj, "team", 0);
-                char unit[64]; jstr(obj, "unit", unit, sizeof(unit));
-                float sx = 0.5f, sz = 0.5f;
-                const char *px = jfind(obj, "x"), *pz = jfind(obj, "z");
-                if (px) sx = (float)atof(strchr(px, ':') + 1);
-                if (pz) sz = (float)atof(strchr(pz, ':') + 1);
-                char entry[128];
-                snprintf(entry, sizeof(entry), "%s%d,%s,%.6f,%.6f", first ? "" : ";",
-                         team, unit, sx, sz);
-                strncat(spawns_str, entry, sizeof(spawns_str) - strlen(spawns_str) - 1);
-                first = 0;
-            }
+            if (olen >= (int)sizeof(obj)) fatal("[BridgeAI] a spawn is too long");
+            memcpy(obj, p, olen); obj[olen] = '\0';
+            int team = jint(obj, "team", 0);
+            char unit[64]; jstr(obj, "unit", unit, sizeof(unit));
+            float sx = 0.5f, sz = 0.5f;
+            const char *px = jfind(obj, "x"), *pz = jfind(obj, "z");
+            if (px) sx = (float)atof(strchr(px, ':') + 1);
+            if (pz) sz = (float)atof(strchr(pz, ':') + 1);
+            buffer_format(&msg, "%s%d,%s,%.6f,%.6f", first ? "" : ";", team, unit, sx, sz);
+            first = 0;
             p = obj_end;
         }
     }
 
-    snprintf(msg, sizeof(msg), "rl_reset|%d|%s|%s", ep, spawns_str, states_str);
+    /* States: two per allyteam (fire, move; -1 keeps the unit's default), copied as they are. */
+    buffer_append(&msg, "|", 1);
+    const char *states_arr = jarray_start(reset_json, "states");
+    if (states_arr) {
+        const char *states_end = strchr(states_arr, ']');
+        if (states_end) buffer_append(&msg, states_arr, (size_t)(states_end - states_arr));
+    }
 
     char response[MAX_RESPONSE_SIZE];
-    call_gadget(msg, response);
-
-    /* Response is the comma-separated list of spawned unit IDs */
-    strncpy(spawned_units, response, sizeof(spawned_units) - 1);
-    spawned_units[sizeof(spawned_units) - 1] = '\0';
+    call_gadget(msg.data, response);
+    read_chunks("rl_spawned", ',', &spawned_units);
 }
 
 /* Start a new episode from the "reset" message in line[]; its first observation goes on the next frame. */
 static void start_episode(int frame) {
-    call_gadget_reset(line);
+    call_gadget_reset(line.data);
     episode_start_frame = frame;
     prev_decision_frame = frame;
     next_decision_frame = frame + decision_interval;
@@ -553,6 +590,10 @@ EXPORT(int) handleEvent(int skirmishAIId, int topic, const void *data) {
         ai_id = skirmishAIId;
         const struct SInitEvent *e = (const struct SInitEvent *)data;
         cb = e->callback;
+        buffer_clear(&spawned_units);
+        buffer_clear(&commands);
+        buffer_clear(&obs);
+        buffer_clear(&line);
 
         /* Read AI options */
         const char *port_str = cb->SkirmishAI_OptionValues_getValueByKey(ai_id, "port");
@@ -594,7 +635,7 @@ EXPORT(int) handleEvent(int skirmishAIId, int topic, const void *data) {
             pending_reset_obs = 0;
             send_observation(frame, 0);
             if (!tcp_recv()) { log_msg("[BridgeAI] connection lost"); return -1; }
-            char type[32]; jstr(line, "type", type, sizeof(type));
+            char type[32]; jstr(line.data, "type", type, sizeof(type));
             if (strcmp(type, "quit") == 0) { log_msg("[BridgeAI] quit"); return -1; }
             if (strcmp(type, "actions") == 0) apply_actions();
             /* A reset right after a reset (RLlib does it, e.g. evaluation's force_reset): a new episode again. */
@@ -614,7 +655,7 @@ EXPORT(int) handleEvent(int skirmishAIId, int topic, const void *data) {
             send_terrain();
 
             if (!tcp_recv()) { log_msg("[BridgeAI] connection lost"); return -1; }
-            char type[32]; jstr(line, "type", type, sizeof(type));
+            char type[32]; jstr(line.data, "type", type, sizeof(type));
             if (strcmp(type, "quit") == 0) { log_msg("[BridgeAI] quit"); return -1; }
             if (strcmp(type, "reset") != 0) break;
 
@@ -631,7 +672,7 @@ EXPORT(int) handleEvent(int skirmishAIId, int topic, const void *data) {
             send_observation(frame, frames_since);
             if (!tcp_recv()) { log_msg("[BridgeAI] connection lost"); return -1; }
 
-            char type[32]; jstr(line, "type", type, sizeof(type));
+            char type[32]; jstr(line.data, "type", type, sizeof(type));
             if (strcmp(type, "quit") == 0) { log_msg("[BridgeAI] quit"); return -1; }
             if (strcmp(type, "actions") == 0) {
                 apply_actions();

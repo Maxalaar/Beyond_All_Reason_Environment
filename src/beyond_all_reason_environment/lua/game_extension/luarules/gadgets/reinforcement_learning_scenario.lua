@@ -6,20 +6,23 @@
 --    first agent team) sends its requests via gadget:RecvSkirmishAIMessage. The BridgeAI calls COMMAND_CALL_LUA_RULES, which invokes this
 --    handler synchronously, in the same frame — no server-lead delay.
 --      "rl_reset|<episode>|<team>,<unit>,<x>,<z>;...|<t0_fire>,<t0_move>,<t1_fire>,<t1_move>,..."
---         Returns: "<unit_id>,<unit_id>,..." (spawn order).
+--         Returns "".
+--      "rl_spawned|<first index>"
+--         The unit IDs of the last reset, in spawn order, in chunks as "rl_commands" below:
+--         "<next index>|<unit_id>,<unit_id>,...".
 --      "rl_actions|<snap radius>|<unit>,<command>,<x>,<z>;..."
 --         Orders of the agents of every agent team (a Skirmish AI can only order its own team's units, so the
 --         gadget gives them all). "attack" targets the enemy of the unit's allyteam nearest to (x, z) within the
 --         snap radius, otherwise it is ignored. Returns "".
 --      "rl_commands|<first index>"
 --         Current order of every unit, "<unit>,<command>,<target x>,<target z>;..." (empty target: none), from
---         the first index on; responses are capped near 9 kB, so the answer starts with the next index to ask
---         for, or -1 when complete: "<next index>|<entries>".
+--         the first index on; responses are capped near 9 kB (the engine's limit is 10240 bytes), so the answer starts
+--         with the next index to ask for, or -1 when complete: "<next index>|<entries>".
 --
 -- 2. A game without Python (run.py, game.game_mod_options): the mod option reinforcement_learning_scenario holds the
---    same spawns and states, "<team>,<unit>,<x>,<z>/...|<t0_fire>,<t0_move>,...", applied once when the game loads
---    (GamePreload, before the first frame). Spawns are separated by "/" there because ";" ends a value in the start
---    script.
+--    same spawns and states, "<team>,<unit>,<x>,<z>,<x>,<z>.../...|<t0_fire>,<t0_move>,...", applied once when the game
+--    loads (GamePreload, before the first frame). Consecutive units of a team and a type share their group: the start
+--    script is limited in size. Groups are separated by "/" there because ";" ends a value in the start script.
 --
 -- No commander is created when units are placed: Python also sets BAR's scenariooptions mod option, whose unit
 -- loadout replaces the commanders (game.no_commander_mod_options).
@@ -51,6 +54,7 @@ local modOptions = Spring.GetModOptions()
 
 local currentEpisode  = -1
 local episodeFeatures = {}  -- wrecks created during the current episode
+local spawnedUnitIDs  = {}  -- of the last reset, as text; "-1" where the engine could not create the unit
 
 local function split(text, separator)
 	local parts = {}
@@ -128,12 +132,12 @@ end
 
 local function reset(message)
 	local fields = split(message, "|")
-	local unitIDs = placeScenario(fields[2], ";", fields[3])
+	spawnedUnitIDs = {}  -- none, if placing the units fails: Python then reports it
+	spawnedUnitIDs = placeScenario(fields[2], ";", fields[3])
 	currentEpisode = tonumber(fields[1])
 	-- For the graphics widget (graphics_settings.lua), which removes the ground scars of the previous episode.
 	Spring.SetGameRulesParam("reinforcement_learning_episode", currentEpisode)
-	-- Return the spawned unit IDs to the BridgeAI (synchronous response).
-	return table.concat(unitIDs, ",")
+	return ""
 end
 
 -- AttackNearest: every intervalFrames, each unit attacks the nearest enemy it sees, or moves towards the nearest
@@ -182,12 +186,24 @@ for _, entry in ipairs(split(modOptions.reinforcement_learning_controllers or ""
 	end
 end
 
+-- "<team>,<unit>,<x>,<z>,<x>,<z>.../..." of the mod option: the spawns one by one, as placeScenario reads them.
+local function expandedSpawns(text)
+	local spawns = {}
+	for _, group in ipairs(split(text, "/")) do
+		local values = split(group, ",")
+		for index = 3, #values, 2 do
+			spawns[#spawns + 1] = values[1] .. "," .. values[2] .. "," .. values[index] .. "," .. values[index + 1]
+		end
+	end
+	return table.concat(spawns, "/")
+end
+
 -- Like BAR's own loadout (unit_scenario_loadout.lua): the units exist from the first frame on.
 function gadget:GamePreload()
 	local scenario = modOptions.reinforcement_learning_scenario
 	if scenario and scenario ~= "" and Spring.GetGameFrame() < 1 then
 		local fields = split(scenario, "|")
-		placeScenario(fields[1], "/", fields[2])
+		placeScenario(expandedSpawns(fields[1]), "/", fields[2])
 		currentEpisode = 0
 	end
 end
@@ -273,9 +289,25 @@ local function currentCommands(message)
 	return "-1|" .. table.concat(entries, ";")
 end
 
+local function spawnedUnits(message)
+	local first = tonumber(message) or 0
+	local entries, length = {}, 0
+	for index = first + 1, #spawnedUnitIDs do
+		local entry = spawnedUnitIDs[index]
+		if length + #entry + 1 > MAXIMUM_RESPONSE_LENGTH then
+			return (index - 1) .. "|" .. table.concat(entries, ",")
+		end
+		entries[#entries + 1] = entry
+		length = length + #entry + 1
+	end
+	return "-1|" .. table.concat(entries, ",")
+end
+
 function gadget:RecvSkirmishAIMessage(aiTeam, message)
 	if message:sub(1, 9) == "rl_reset|" then
 		return reset(message:sub(10))
+	elseif message:sub(1, 11) == "rl_spawned|" then
+		return spawnedUnits(message:sub(12))
 	elseif message:sub(1, 11) == "rl_actions|" then
 		return applyActions(message:sub(12))
 	elseif message:sub(1, 12) == "rl_commands|" then

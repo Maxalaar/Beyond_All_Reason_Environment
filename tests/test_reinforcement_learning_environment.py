@@ -16,7 +16,12 @@ from beyond_all_reason_environment.controllers import (
     HoldAndFire,
     Passive,
 )
-from beyond_all_reason_environment.game import GameConfiguration, controller_mod_options, unit_states
+from beyond_all_reason_environment.engine_configuration import EngineConfiguration, GraphicsConfiguration
+from beyond_all_reason_environment.game import (
+    GameConfiguration,
+    controller_mod_options,
+    unit_states,
+)
 from beyond_all_reason_environment.game_extension import extension_game_name, write_game_extension
 from beyond_all_reason_environment.installation import GAME_VERSION
 from beyond_all_reason_environment.reinforcement_learning_environment import (
@@ -47,6 +52,7 @@ from beyond_all_reason_environment.scenario import (
     TeamConfiguration,
     spawn_positions,
 )
+from beyond_all_reason_environment.units import units
 from beyond_all_reason_environment.scenarios import (
     combined_arms_arena,
     combined_arms_commander_arena,
@@ -517,6 +523,112 @@ def test_game_extension_depends_on_the_pinned_game(tmp_path: Path):
     archive = next((tmp_path / "games").iterdir())
     assert GAME_VERSION in (archive / "modinfo.lua").read_text()
     assert (archive / "luarules" / "gadgets" / "reinforcement_learning_scenario.lua").exists()
+
+
+def pawns(per_team: int) -> ScenarioConfiguration:
+    """A flat arena with ``per_team`` Pawns on each side, anywhere in their halves."""
+    army = {units.armada.bot.t1.pawn: per_team}
+    return replace(
+        one_versus_one,
+        teams=[replace(team, units=dict(army), spawn_zone=None, spawn_depth=1.0) for team in one_versus_one.teams],
+    )
+
+
+def test_a_reset_that_does_not_create_every_unit_is_an_error(monkeypatch):
+    environment = ReinforcementLearningEnvironment(environment_configuration(one_versus_one))
+    environment._process = object()
+    environment.run_directory = Path("run")
+    monkeypatch.setattr(environment, "_send", lambda message: None)
+    for spawned_units in ("", "7", "7,-1"):
+        monkeypatch.setattr(environment, "_receive_observation", lambda: {"spawned_units": spawned_units})  # noqa: B023
+        with pytest.raises(RuntimeError, match="units"):
+            environment.reset(seed=0)
+    environment._process = None
+
+
+@pytest.mark.parametrize(
+    ("engine", "games_played", "restarted"),
+    [
+        (EngineConfiguration(games_before_engine_restart=3), 2, False),
+        (EngineConfiguration(games_before_engine_restart=3), 3, True),
+        (EngineConfiguration(games_before_engine_restart=None), 1_000_000, False),
+        (EngineConfiguration(games_before_engine_restart=3, graphics=GraphicsConfiguration(show=True)), 3, False),
+    ],
+)
+def test_an_engine_is_replaced_after_its_games_unless_it_has_a_window(engine, games_played, restarted, monkeypatch):
+    environment = ReinforcementLearningEnvironment(environment_configuration(engine=engine))
+    killed = []
+    closed = []
+
+    class Engine:
+        kill = staticmethod(lambda: killed.append(True))
+
+    environment._process = Engine()
+    environment._games_on_this_engine = games_played
+    monkeypatch.setattr(environment, "close", lambda: closed.append(True))
+    environment._restart_engine_if_due()
+    assert bool(killed) == restarted
+    assert bool(closed) == restarted
+
+
+def test_games_before_engine_restart_must_be_positive():
+    with pytest.raises(ValueError, match="games_before_engine_restart"):
+        EngineConfiguration(games_before_engine_restart=0)
+
+
+@pytest.mark.engine
+def test_a_large_army_is_created_where_python_asks_and_takes_its_orders():
+    # 200 units: more than the 79 Pawns of the former 2048 characters of the BridgeAI.
+    configuration = environment_configuration(pawns(100), [Agent(), Agent()])
+    with ReinforcementLearningEnvironment(configuration) as environment:
+        sent = []
+        send = environment._send
+        environment._send = lambda message: (sent.append(message), send(message))[1]
+        observations, _ = environment.reset(seed=0)
+        assert len(observations) == 200
+        raw = environment._previous
+        units_by_id = {unit["id"]: unit for unit in raw["units"]}
+        spawns = sent[-1]["spawns"]
+        by_team = {team: [spawn for spawn in spawns if spawn["team"] == team] for team in (0, 1)}
+        for agent, unit_id in environment._agent_unit_ids.items():
+            team = environment.agent_teams[environment.possible_agents.index(agent)]
+            spawn = by_team[team][int(agent.rsplit("_", 1)[1])]
+            assert units_by_id[unit_id]["x"] == pytest.approx(spawn["x"], abs=0.01)
+            assert units_by_id[unit_id]["z"] == pytest.approx(spawn["z"], abs=0.01)
+        environment.step(
+            {
+                agent: {"command": COMMANDS.index("move"), "target": np.array([0.5, 0.5], np.float32)}
+                for agent in environment.agents
+            }
+        )
+        orders = environment._previous["units"]
+        assert len(orders) == 200
+        # Not all: a Pawn that starts near the point has already arrived, and attacks an enemy in contact.
+        assert sum(unit["command"] == "move" for unit in orders) >= 180
+        environment._process.kill()
+
+
+@pytest.mark.engine
+def test_an_environment_goes_on_playing_on_a_fresh_engine():
+    configuration = environment_configuration(
+        replace(one_versus_one, maximum_game_minutes=0.1), engine=EngineConfiguration(games_before_engine_restart=2)
+    )
+    with ReinforcementLearningEnvironment(configuration) as environment:
+        environment.reset(seed=0)
+        first_engine = environment._process.pid
+        environment.reset()
+        assert environment._process.pid == first_engine
+        observations, _ = environment.reset()
+        assert environment._process.pid != first_engine
+        assert environment._games_on_this_engine == 1
+        assert set(observations) == set(environment.possible_agents)
+        environment.step(
+            {
+                agent: {"command": COMMANDS.index("continue"), "target": np.zeros(2, np.float32)}
+                for agent in environment.agents
+            }
+        )
+        environment._process.kill()
 
 
 @pytest.mark.engine

@@ -213,3 +213,19 @@ so the environment must match its interface (to confirm).
   (the effects are drawn) nor with record_replay (a replay checks the archive's checksum, and the viewer has the full
   extension). Simulation digests are identical with and without, over 4 games. The checksum of the whole game archive at
   startup leaves ~1.4 GB, perhaps only retained by mimalloc; not treated. The 1 GiB mmaps are mimalloc's arena reservations.
+- Growth of an engine (2026-11-06): ~80 kB per game played, the same for 10, 38 and 74 units (~11 kB per reset alone),
+  all in one mimalloc arena; 0.12 GB/h per engine in training (~120 kB per game there, gap not explained). Not LuaUI: with
+  an empty luaui.lua the engine grows as much (its Lua memory no longer grows, 0.29 GB less, identical simulation over 8
+  games; left in place, the user's choice). Cause not found. EngineConfiguration.games_before_engine_restart (5000) replaces
+  the engine. close() waits 60 s and kills: under a "quit" the engine goes on running.
+- Messages without a maximum size (2026-11-06): bridge_ai.c used to cut the spawns at 2047 characters (79 Pawns: the last
+  unit at z = 0, without an error; 80 or more: 79 units, an exception in Python) and capped the units at 512 per side. Its
+  texts now grow as needed, the spawned IDs come in chunks ("rl_spawned", a response holds 10240 bytes), a reset that does
+  not create every unit is an error in Python, and maxunits is always at its maximum, 32000 (the engine only sizes two
+  arrays of pointers with it, and divides it between the teams). Real engine: 8000 Pawns all created in place and ordered (second reset 12.6 s, step 10.6 s,
+  without the agents' observations); simulation digests identical over 8 games at 38 units. The engine's limit is 32000
+  units. Scripted games carry their units in the start script, grouped by team and type: it failed to load at 69 kB once
+  compressed and loaded at 59 kB (8000 units; before the grouping, 4800 loaded at 42 kB and 8000 failed).
+  configurations/runs/armada_versus_cortex_large_battle.py: 6.5 game minutes in 266 s without a window, no error.
+- Encoding an observation costs ~0.8 ms per agent at 38 units, 11.6 ms at 600, 40 ms at 2000, on one core, for each agent:
+  the cost of all agents grows with the square of the units (600 units: 6.9 s per decision). Not treated.

@@ -155,6 +155,14 @@ class EngineConfiguration:
     # Keep runs/reinforcement_learning_environments/<run>/ (start script, engine log) after the environment closes,
     # for debugging.
     keep_run_directory: bool = False
+    # The reinforcement learning environment replaces its engine by a fresh one after this many games, because an
+    # engine grows with every game played (~80 kB per game, the same for 10, 38 and 74 units, measured on 2026-11-06).
+    # None: never. An engine with a window is never replaced: the display or the video would be cut.
+    games_before_engine_restart: int | None = 5000
+
+    def __post_init__(self) -> None:
+        if self.games_before_engine_restart is not None and self.games_before_engine_restart < 1:
+            raise ValueError("games_before_engine_restart must be at least 1, or None")
 
     @property
     def effective_speed(self) -> float:

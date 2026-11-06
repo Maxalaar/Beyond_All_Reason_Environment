@@ -8,6 +8,7 @@ from Python.
 import base64
 import json
 from dataclasses import dataclass, replace
+from itertools import groupby
 
 import numpy as np
 
@@ -93,6 +94,13 @@ def team_name_mod_options(game: GameConfiguration) -> dict[str, str]:
     return {"reinforcement_learning_team_names": "/".join(f"{index},{name}" for index, name in enumerate(names))}
 
 
+def unit_limit_mod_options() -> dict[str, str]:
+    """The game's mod option maxunits at its maximum, also the engine's limit of units: nothing to size to a scenario.
+    The engine divides it between the teams (the default, 2000 per team, would stop a reset of over 1000 units per team,
+    which creates the new units before it removes the old), and only sizes two arrays of pointers with it."""
+    return {"maxunits": "32000"}
+
+
 # Names no unit: BAR's loadout gadget (unit_scenario_loadout.lua) skips it, so the loadout creates nothing.
 LOADOUT_PLACEHOLDER = "reinforcement_learning_placeholder"
 
@@ -123,6 +131,7 @@ def game_mod_options(game: GameConfiguration, seed: int) -> dict[str, str]:
     options = {
         "reinforcement_learning_full_vision": "1" if scenario.full_vision else "0",
         **controller_mod_options(game),
+        **unit_limit_mod_options(),
         **team_color_mod_options(scenario),
         **team_name_mod_options(game),
     }
@@ -130,7 +139,10 @@ def game_mod_options(game: GameConfiguration, seed: int) -> dict[str, str]:
         return options
     spawns = spawn_positions(scenario, np.random.default_rng(seed))
     states = unit_states(game, (DEFAULT_STATE, DEFAULT_STATE))
-    spawns_text = "/".join(f"{spawn['team']},{spawn['unit']},{spawn['x']:.6f},{spawn['z']:.6f}" for spawn in spawns)
+    spawns_text = "/".join(
+        f"{team},{unit}," + ",".join(f"{spawn['x']:.6f},{spawn['z']:.6f}" for spawn in group)
+        for (team, unit), group in groupby(spawns, key=lambda spawn: (spawn["team"], spawn["unit"]))
+    )
     options["reinforcement_learning_scenario"] = f"{spawns_text}|{','.join(map(str, states))}"
     options["deathmode"] = "com" if scenario.commander_death_ends_game else "killall"
     return options | no_commander_mod_options()

@@ -120,6 +120,7 @@ from .controllers import DoNothing
 from .game import (
     controller_mod_options,
     no_commander_mod_options,
+    unit_limit_mod_options,
     team_color_mod_options,
     team_name_mod_options,
     unit_states,
@@ -691,6 +692,7 @@ class ReinforcementLearningEnvironment:
         self._terrain = np.zeros((terrain_h, terrain_w, 3), dtype=np.float32)
         self._random = np.random.default_rng()
         self._episode = -1
+        self._games_on_this_engine = 0
         self._agent_unit_ids: dict[str, int] = {}
         self._previous: dict | None = None
         # Alliance -> (initial enemy health, initial ally health, initial number of enemies).
@@ -739,6 +741,20 @@ class ReinforcementLearningEnvironment:
         self.agents = []
         if self.run_directory is not None and not self.configuration.engine.keep_run_directory:
             shutil.rmtree(self.run_directory, ignore_errors=True)
+
+    def _restart_engine_if_due(self) -> None:
+        """Ends an engine that played its games (EngineConfiguration.games_before_engine_restart): the next reset starts
+        a fresh one. Killed at once: under a "quit" the engine goes on running, and close() would wait for it in vain."""
+        engine = self.configuration.engine
+        due = (
+            self._process is not None
+            and not engine.graphics.show
+            and engine.games_before_engine_restart is not None
+            and self._games_on_this_engine >= engine.games_before_engine_restart
+        )
+        if due:
+            self._process.kill()  # pyright: ignore[reportOptionalMemberAccess]  (due: an engine is running)
+            self.close()
 
     def __enter__(self) -> "ReinforcementLearningEnvironment":
         return self
@@ -794,6 +810,7 @@ class ReinforcementLearningEnvironment:
                 **team_color_mod_options(configuration.game.scenario),
                 **team_name_mod_options(configuration.game),
                 **no_commander_mod_options(),
+                **unit_limit_mod_options(),
             },
         )
         self._process = start_engine(match_configuration, self.run_directory, graphics=configuration.engine.graphics)
@@ -867,8 +884,11 @@ class ReinforcementLearningEnvironment:
     def reset(self, seed: int | None = None, options: dict | None = None):
         if seed is not None:
             self._random = np.random.default_rng(seed)
+        self._restart_engine_if_due()
         if self._process is None:
             self._start()
+            self._games_on_this_engine = 0
+        self._games_on_this_engine += 1
         self._episode += 1
         configuration = self.configuration
         states = unit_states(
@@ -877,7 +897,12 @@ class ReinforcementLearningEnvironment:
         spawns = spawn_positions(configuration.game.scenario, self._random)
         self._send({"type": "reset", "episode": self._episode, "spawns": spawns, "states": states})
         raw = self._receive_observation()
-        spawned = [int(identifier) for identifier in str(raw["spawned_units"]).split(",")]
+        spawned = [int(identifier) for identifier in str(raw["spawned_units"]).split(",") if identifier]
+        created = sum(identifier >= 0 for identifier in spawned)
+        if created != len(spawns):
+            raise RuntimeError(
+                f"The reset created {created} of {len(spawns)} units, see {self.run_directory / 'engine_output.log'}"
+            )
         # Units removed by the reset (the commanders, the previous episode) are still listed for one frame.
         raw["units"] = [u for u in raw["units"] if u["id"] in set(spawned)]
         # Spawns come in team order, units in the order of their team: the same order as the agents.
