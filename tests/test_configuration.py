@@ -19,8 +19,9 @@ from beyond_all_reason_environment import (
     RunConfiguration,
     ScenarioConfiguration,
     TeamConfiguration,
+    match,
 )
-from beyond_all_reason_environment.game_extension import extension_game_name
+from beyond_all_reason_environment.game_extension import ARCHIVE_FOLDER_NAME, extension_game_name
 from beyond_all_reason_environment.installation import GAME_VERSION
 from beyond_all_reason_environment.match import engine_settings, write_graphics_widget
 from beyond_all_reason_environment.run import (
@@ -250,3 +251,20 @@ def test_graphics_settings_reach_the_engine_and_the_widget(tmp_path):
         GraphicsConfiguration(camera_rotation_speed=0)
     with pytest.raises(ValueError):
         GraphicsConfiguration(camera_keys="zq")
+
+
+@pytest.mark.parametrize(
+    ("show", "record_replay", "lightened"),
+    [(False, False, True), (True, False, False), (False, True, False), (True, True, False)],
+)
+def test_only_an_engine_without_a_window_nor_a_replay_goes_without_the_effect_textures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, show: bool, record_replay: bool, lightened: bool
+):
+    monkeypatch.setattr(match.subprocess, "Popen", lambda *arguments, **keywords: None)
+    monkeypatch.setattr(match, "graphical_environment", lambda *arguments: {})
+    configuration = MatchConfiguration(game_version=extension_game_name(), record_replay=record_replay)
+    match.start_engine(configuration, tmp_path, graphics=GraphicsConfiguration(show=show))
+    archive = tmp_path / "games" / ARCHIVE_FOLDER_NAME
+    assert (archive / "gamedata" / "resources.lua").exists() == lightened
+    settings = tmp_path / "springsettings.cfg"
+    assert (settings.exists() and "TextureMemPoolSize = 0" in settings.read_text()) == (not show)

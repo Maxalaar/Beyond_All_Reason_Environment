@@ -208,3 +208,8 @@ so the environment must match its interface (to confirm).
 - Which interface does the user's reinforcement learning library expect
   (Gymnasium, PettingZoo, multi-agent, Dict spaces)?
 - Target: full game vs SMAC-style scenarios first?
+- Memory of an engine (2026-11-06): ~4.25 GB, 3.5 GB without a window and without a replay: start_engine sets
+  TextureMemPoolSize to 0 (0.41 GB) and replaces gamedata/resources.lua in the game extension (~0.3 GB). Not with a window
+  (the effects are drawn) nor with record_replay (a replay checks the archive's checksum, and the viewer has the full
+  extension). Simulation digests are identical with and without, over 4 games. The checksum of the whole game archive at
+  startup leaves ~1.4 GB, perhaps only retained by mimalloc; not treated. The 1 GiB mmaps are mimalloc's arena reservations.

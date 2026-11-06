@@ -93,6 +93,10 @@ def graphics_library_path() -> str:
     return f"{path}:{SYSTEM_OPENGL_LIBRARY_DIRECTORY}"
 
 
+# An engine without a window keeps no memory pool for its images: ~0.4 GB of the ~4.2 GB of an engine.
+HEADLESS_ENGINE_SETTINGS = {"TextureMemPoolSize": "0"}
+
+
 def engine_settings(graphics: GraphicsConfiguration) -> dict[str, str]:
     """Engine settings (springsettings.cfg) for the window and the sound."""
     if graphics.fullscreen:
@@ -207,7 +211,7 @@ def start_engine(
 
     uses_game_extension = configuration.game_version == extension_game_name()
     if uses_game_extension:
-        write_game_extension(run_directory)
+        write_game_extension(run_directory, without_effect_textures=not shown and not configuration.record_replay)
     if shown:
         # In the game extension, the graphics widget is a widget of the game: Beyond All Reason lets only those
         # disable other widgets (the interface presets). Otherwise a user widget, without the presets.
@@ -231,6 +235,9 @@ def start_engine(
         environment = graphical_environment(run_directory, graphics)  # pyright: ignore[reportArgumentType]
     else:
         environment = {**os.environ, "SPRING_DATADIR": str(GAME_DATA_DIRECTORY)}
+        (run_directory / "springsettings.cfg").write_text(
+            "".join(f"{key} = {value}\n" for key, value in HEADLESS_ENGINE_SETTINGS.items())
+        )
     with open(run_directory / "engine_output.log", "w") as log_file:
         # The child process keeps its own handle on the log file.
         process = subprocess.Popen(
