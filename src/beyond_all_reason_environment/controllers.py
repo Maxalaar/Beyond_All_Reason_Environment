@@ -15,8 +15,12 @@ matches. Adding a controller means a subclass here, and for a scripted one a fun
 """
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from .start_script import FRAMES_PER_SECOND, ArtificialIntelligencePlayer, Side
+
+if TYPE_CHECKING:
+    from .reinforcement_learning_environment_configuration import ObservationConfiguration
 
 # Fire states: 0 hold fire, 1 return fire, 2 fire at will. Move states: 0 hold position, 1 manoeuvre, 2 roam.
 FIRE_AT_WILL, HOLD_FIRE = 2, 0
@@ -120,7 +124,14 @@ class Agent(Controller):
 
     Only the reinforcement learning environment can run it, on any number of teams (several for self-play); their
     units' states come from ActionConfiguration.
+
+    ``observation``: what the agents of this team see; None, the environment's (its ``observation``). A policy
+    trained on another observation plays with its own: the observation it was trained on.
     """
+
+    # Not compared nor hashed: an ObservationConfiguration is not hashable. Keyword only: subclasses (Checkpoint)
+    # may add fields without a default.
+    observation: "ObservationConfiguration | None" = field(default=None, compare=False, kw_only=True)
 
     def player(self, side: Side | list[Side]) -> ArtificialIntelligencePlayer:
         return ArtificialIntelligencePlayer(short_name="BridgeAI", version="0.1", side=side, label=self.label)

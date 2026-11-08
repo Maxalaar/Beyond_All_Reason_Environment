@@ -1,0 +1,130 @@
+"""Versions of the observation: a version never changes (the policies trained on it play with it), and each team of
+agents sees with its own observation."""
+
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from beyond_all_reason_environment.controllers import Agent, AttackNearest, DoNothing
+from beyond_all_reason_environment.game import GameConfiguration
+from beyond_all_reason_environment.reinforcement_learning_environment import (
+    ReinforcementLearningEnvironment,
+    chassis_feature_names,
+    encode_observation,
+    weapon_feature_names,
+)
+from beyond_all_reason_environment.reinforcement_learning_environment_configuration import (
+    ObservationConfiguration,
+    ReinforcementLearningEnvironmentConfiguration,
+)
+
+from .observation_fixture import MAP_SIZE, OBSERVER, RAW, SCENARIO, configuration
+
+# The observation of version 1 on observation_fixture.RAW, made by the code from before the versions (2026-11-08).
+# Never to be made again: a difference is a change of version 1, which the policies trained on it would not survive.
+VERSION_1 = Path(__file__).parent / "data" / "observation_version_1.npz"
+
+
+def test_version_1_gives_what_it_always_gave():
+    frozen = np.load(VERSION_1)
+    observation = encode_observation(RAW, OBSERVER, "armpw", configuration(), MAP_SIZE)
+    space = ReinforcementLearningEnvironment(configuration()).observation_space("team0_unit_0")
+
+    assert set(observation) == set(frozen.files) - {"terrain_shape"}
+    for key, values in observation.items():
+        assert np.array_equal(values, frozen[key]), key
+        assert space[key].shape == values.shape, key
+    assert space["terrain"].shape == tuple(frozen["terrain_shape"])
+
+
+def test_an_unknown_version_is_refused():
+    with pytest.raises(ValueError, match="unknown observation version"):
+        ObservationConfiguration(version=99)
+
+
+def two_teams_of_agents(observation_of_team_2: ObservationConfiguration | None):
+    """Agents on teams 0 and 2 (enemies); team 2 with its own observation if given."""
+    return ReinforcementLearningEnvironmentConfiguration(
+        game=GameConfiguration(
+            SCENARIO, [Agent(), AttackNearest(), Agent(observation=observation_of_team_2), DoNothing()]
+        ),
+        observation=ObservationConfiguration(maximum_ally_units=3, maximum_enemy_units=4),
+    )
+
+
+def test_each_team_of_agents_sees_with_its_own_observation():
+    environment = ReinforcementLearningEnvironment(
+        two_teams_of_agents(ObservationConfiguration(maximum_weapons_per_unit=1))
+    )
+    team_0, team_2 = environment.observation_space("team0_unit_0"), environment.observation_space("team2_unit_0")
+
+    assert (team_0["self_weapons"].shape[0], team_2["self_weapons"].shape[0]) == (4, 1)
+    # Counts left unset follow the game, from the side of the agents' alliances.
+    assert team_2["enemy_units_chassis"].shape[0] == team_0["enemy_units_chassis"].shape[0] + 1
+    observation = encode_observation(
+        RAW,
+        5,
+        "armpw",
+        environment.configuration,
+        MAP_SIZE,
+        observation_configuration=environment._team_observations[2],
+    )
+    assert observation["self_weapons"].shape == team_2["self_weapons"].shape
+    assert observation["self_weapon_mask"].tolist() == [1.0]
+
+
+def test_without_its_own_observation_a_team_sees_with_the_environments():
+    environment = ReinforcementLearningEnvironment(two_teams_of_agents(None))
+    assert environment.observation_space("team0_unit_0") is not environment.observation_space("team2_unit_0")
+    assert environment.observation_space("team0_unit_0") == environment.observation_space("team2_unit_0")
+
+
+def test_every_team_of_agents_needs_the_terrain_resolution_of_the_environment():
+    with pytest.raises(ValueError, match="same resolution"):
+        two_teams_of_agents(ObservationConfiguration(terrain_resolution=(32, 32)))
+
+
+def test_an_agent_with_its_own_observation_is_still_an_agent_like_the_others():
+    own = Agent(observation=ObservationConfiguration(maximum_weapons_per_unit=1))
+    assert own == Agent() and hash(own) == hash(Agent())
+    assert replace(own, observation=None).observation is None
+
+
+def test_version_2_is_version_1_and_what_units_are_and_what_weapons_hit():
+    raw = {
+        **RAW,
+        "unit_types": {
+            **RAW["unit_types"],
+            # The observer is an anti-aircraft bot: its weapon targets the air only.
+            "armpw": {
+                **RAW["unit_types"]["armpw"],
+                "is_amphibious": 1,
+                "weapons": [{**RAW["unit_types"]["armpw"]["weapons"][0], "targets_air": 1}],
+            },
+            "armstump": {
+                **RAW["unit_types"]["armstump"],
+                "weapons": [{**weapon, "targets_surface": 1} for weapon in RAW["unit_types"]["armstump"]["weapons"]],
+            },
+            "armllt": {**RAW["unit_types"]["armllt"], "is_aircraft": 1},
+        },
+    }
+    version_1 = configuration()
+    version_2 = replace(version_1, observation=replace(version_1.observation, version=2))
+    first = encode_observation(raw, OBSERVER, "armpw", version_1, MAP_SIZE)
+    second = encode_observation(raw, OBSERVER, "armpw", version_2, MAP_SIZE)
+    chassis = chassis_feature_names(version_2.observation)
+    weapon = weapon_feature_names(version_2.observation)
+
+    assert chassis[: len(chassis_feature_names(version_1.observation))] == chassis_feature_names(version_1.observation)
+    assert chassis[-5:] == ["is_aircraft", "is_ship", "is_hovercraft", "is_underwater", "is_amphibious"]
+    assert weapon[-3:] == ["targets_air", "targets_surface", "targets_underwater"]
+    for key, values in first.items():
+        assert np.array_equal(second[key][..., : values.shape[-1]], values), key
+    assert second["self_chassis"][-5:].tolist() == [0, 0, 0, 0, 1]
+    assert second["self_weapons"][0, -3:].tolist() == [1, 0, 0]
+    # The enemy building (armllt) is the only enemy building; its row says aircraft here.
+    assert second["enemy_buildings_chassis"][0, chassis.index("is_aircraft")] == 1
+    space = ReinforcementLearningEnvironment(version_2).observation_space("team0_unit_0")
+    assert all(space[key].shape == values.shape for key, values in second.items())

@@ -27,6 +27,12 @@ from .scenarios.five_versus_five import five_versus_five
 COMMANDS = ("continue", "move", "fight", "attack", "stop")
 
 
+# The versions of the observation, the features each one gives (reinforcement_learning_environment.py). A version
+# never changes once a policy was trained on it: a new feature makes a new version, and the policies of the old ones
+# still play.
+OBSERVATION_VERSIONS = (1, 2)
+
+
 @dataclass
 class ObservationConfiguration:
     """What each agent sees. Entity lists take the nearest entities, up to these counts (padded and masked).
@@ -35,6 +41,10 @@ class ObservationConfiguration:
     ReinforcementLearningEnvironmentConfiguration).
     """
 
+    # Which features (OBSERVATION_VERSIONS). 1: the observation of every policy trained before 2026-11-08. 2: version 1,
+    # and what a unit is (aircraft, ship, hovercraft, submarine, amphibious) and what each weapon can hit (air,
+    # surface, under water), from the game's own categories.
+    version: int = 1
     # Actor observation: units of the agent's alliance (other than its own), and of all enemy alliances combined.
     maximum_ally_units: int | None = None
     maximum_enemy_units: int | None = None
@@ -52,6 +62,8 @@ class ObservationConfiguration:
     terrain_resolution: tuple[int, int] = (64, 64)
 
     def __post_init__(self) -> None:
+        if self.version not in OBSERVATION_VERSIONS:
+            raise ValueError(f"unknown observation version {self.version}, known: {OBSERVATION_VERSIONS}")
         if self.terrain_resolution[0] < 1 or self.terrain_resolution[1] < 1:
             raise ValueError("terrain_resolution dimensions must be at least 1")
 
@@ -149,3 +161,16 @@ class ReinforcementLearningEnvironmentConfiguration:
                 )
         # replace() makes a copy: an ObservationConfiguration shared by several configurations stays untouched.
         self.observation = self.observation.resolved(self.game)
+        for team_index in self.game.agent_teams:
+            observation = self.team_observation(team_index)
+            # The bridge sends the terrain at one resolution.
+            if observation.terrain_resolution != self.observation.terrain_resolution:
+                raise ValueError(
+                    f"team {team_index} sees the terrain at {observation.terrain_resolution}, the environment at "
+                    f"{self.observation.terrain_resolution}: every team of agents needs the same resolution"
+                )
+
+    def team_observation(self, team_index: int) -> ObservationConfiguration:
+        """What the agents of the team ``team_index`` see: its controller's observation, else the environment's."""
+        own = getattr(self.game.controllers[team_index], "observation", None)
+        return self.observation if own is None else own.resolved(self.game)

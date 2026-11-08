@@ -122,7 +122,7 @@ def test_observation_separates_allies_and_enemies_nearest_first():
     configuration = environment_configuration(
         observation=ObservationConfiguration(maximum_ally_units=3, maximum_enemy_units=3)
     )
-    chassis_names = chassis_feature_names(configuration)
+    chassis_names = chassis_feature_names(configuration.observation)
     state_names = state_feature_names()
     # unit 1 = observer (team 0, x=0.40)
     # unit 2 = ally (team 0, x=0.41, nearest ally)
@@ -136,7 +136,7 @@ def test_observation_separates_allies_and_enemies_nearest_first():
 
     n_chassis = len(chassis_names)
     n_state = len(state_names)
-    n_weapon = len(weapon_feature_names())
+    n_weapon = len(weapon_feature_names(configuration.observation))
     max_ally = configuration.observation.maximum_ally_units
     max_enemy = configuration.observation.maximum_enemy_units
     max_weapons = configuration.observation.maximum_weapons_per_unit
@@ -179,7 +179,7 @@ def test_observation_separates_allies_and_enemies_nearest_first():
     assert observation["self_chassis"][chassis_names.index("armor_type_0")] == pytest.approx(0.0)
 
     # Weapon damage per armor type (damage_per_type=[10, 20, 50], normalized /1000).
-    damage_idx = weapon_feature_names().index("damage_armor_2")
+    damage_idx = weapon_feature_names(configuration.observation).index("damage_armor_2")
     assert observation["self_weapons"][0, damage_idx] == pytest.approx(50.0 / 1000.0)
 
 
@@ -383,8 +383,8 @@ def test_one_observation_configuration_can_serve_several_scenarios():
 
 def test_chassis_features_do_not_depend_on_the_unit_types_of_the_scenario():
     # No unit type one-hot: the weights trained on Pawns fit a scenario with other units.
-    pawns_only = chassis_feature_names(environment_configuration(one_versus_one))
-    combined_arms = chassis_feature_names(environment_configuration(combined_arms_arena))
+    pawns_only = chassis_feature_names(environment_configuration(one_versus_one).observation)
+    combined_arms = chassis_feature_names(environment_configuration(combined_arms_arena).observation)
     assert pawns_only == combined_arms
     assert not any(name.startswith("type_") for name in pawns_only)
 

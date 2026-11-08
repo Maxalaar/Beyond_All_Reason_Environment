@@ -82,6 +82,38 @@ static int map_height_sq = 128;
 /* Number of BAR armor types, queried from the engine in EVENT_INIT (STATIC API). */
 static int num_armor_types = 15;
 
+/* Category bits of the game (alldefs_post.lua decides which units are in which category): a unit's categories tell
+ * aircraft, ships, hovercraft and submarines apart. Read once at initialisation; 0 if the game has no such category. */
+static int category_aircraft, category_ship, category_hovercraft, category_underwater, category_amphibious,
+           category_surface;
+/* A weapon mount hits a unit when its onlytargetcategory shares a bit with the unit's categories. It can hit air
+ * when it shares one with an aircraft of the game: with the union of the categories of all aircraft (and likewise
+ * for the units on the surface and those under water). NOTSUB, for one, is no union of the bits above. Under water,
+ * the weapon must also be a water weapon (torpedoes). Not checked, as the engine does not: a bomb allowed to target
+ * aircraft (NOTSUB) falls without hitting them. */
+static int targets_of_aircraft, targets_of_surface, targets_of_underwater;
+
+static void read_categories(void) {
+    category_aircraft   = cb->Game_getCategoryFlag(ai_id, "VTOL");
+    category_ship       = cb->Game_getCategoryFlag(ai_id, "SHIP");
+    category_hovercraft = cb->Game_getCategoryFlag(ai_id, "HOVER");
+    category_underwater = cb->Game_getCategoryFlag(ai_id, "UNDERWATER");
+    category_amphibious = cb->Game_getCategoryFlag(ai_id, "CANBEUW");
+    category_surface    = cb->Game_getCategoryFlag(ai_id, "SURFACE");
+    int count = cb->getUnitDefs(ai_id, NULL, 0);
+    if (count <= 0) return;
+    int *definitions = malloc(sizeof(int) * (size_t)count);
+    if (definitions == NULL) return;
+    count = cb->getUnitDefs(ai_id, definitions, count);
+    for (int i = 0; i < count; i++) {
+        int category = cb->UnitDef_getCategory(ai_id, definitions[i]);
+        if (category & category_aircraft)   targets_of_aircraft   |= category;
+        if (category & category_surface)    targets_of_surface    |= category;
+        if (category & category_underwater) targets_of_underwater |= category;
+    }
+    free(definitions);
+}
+
 /* Episode */
 typedef enum { S_INIT, S_RUNNING } BridgeState;
 static BridgeState bridge_state = S_INIT;
@@ -339,11 +371,16 @@ static void append_unit_type(int def_id, const char *name, int *first) {
     float max_hp   = cb->UnitDef_getHealth(ai_id, def_id);
     int   armor_t  = cb->UnitDef_getArmorType(ai_id, def_id);
     int   can_move = cb->UnitDef_isMoveDataAvailable(ai_id, def_id) ? 1 : 0;
+    int   category = cb->UnitDef_getCategory(ai_id, def_id);
     if (!(*first)) obs_str(",");
     obs_printf(
         "\"%s\":{\"speed\":%.4f,\"weapon_range\":%.4f,\"sight\":%.4f,"
-        "\"maximum_health\":%.2f,\"armor_type\":%d,\"can_move\":%d,\"weapons\":[",
-        name, speed, wr, sight, max_hp, armor_t, can_move);
+        "\"maximum_health\":%.2f,\"armor_type\":%d,\"can_move\":%d,"
+        "\"is_aircraft\":%d,\"is_ship\":%d,\"is_hovercraft\":%d,\"is_underwater\":%d,\"is_amphibious\":%d,"
+        "\"weapons\":[",
+        name, speed, wr, sight, max_hp, armor_t, can_move,
+        (category & category_aircraft) != 0, (category & category_ship) != 0, (category & category_hovercraft) != 0,
+        (category & category_underwater) != 0, (category & category_amphibious) != 0);
 
     int n_mounts = cb->UnitDef_getWeaponMounts(ai_id, def_id);
     if (n_mounts < 0) n_mounts = 0;
@@ -356,12 +393,18 @@ static void append_unit_type(int def_id, const char *name, int *first) {
         float wreload = cb->WeaponDef_getReload(ai_id, wdef_id);
         float waoe    = cb->WeaponDef_getAreaOfEffect(ai_id, wdef_id);
         int   wpar    = cb->WeaponDef_isParalyzer(ai_id, wdef_id) ? 1 : 0;
+        int   targets = cb->UnitDef_WeaponMount_getOnlyTargetCategory(ai_id, def_id, m);
+        /* As the engine's CWeapon::TestTarget: the categories first, then only a water weapon fires under water. */
+        int   water   = cb->WeaponDef_isWaterWeapon(ai_id, wdef_id) ? 1 : 0;
         float dmg[32] = {0.0f};
         int   n_got   = cb->WeaponDef_Damage_getTypes(ai_id, wdef_id, dmg, n_at);
         if (n_got < 0) n_got = 0;
         if (!w_first) obs_str(",");
         obs_printf("{\"range\":%.2f,\"reload\":%.4f,\"aoe\":%.2f,\"paralyzed\":%d,"
-                   "\"damage_per_type\":[", wrange, wreload, waoe, wpar);
+                   "\"targets_air\":%d,\"targets_surface\":%d,\"targets_underwater\":%d,"
+                   "\"damage_per_type\":[", wrange, wreload, waoe, wpar,
+                   (targets & targets_of_aircraft) != 0, (targets & targets_of_surface) != 0,
+                   water && (targets & targets_of_underwater) != 0);
         for (int t = 0; t < n_at; t++) {
             float d = (t < n_got) ? dmg[t] : 0.0f;
             if (t > 0) obs_str(",");
@@ -617,6 +660,8 @@ EXPORT(int) handleEvent(int skirmishAIId, int topic, const void *data) {
         int n_armor = cb->WeaponDef_getNumDamageTypes(ai_id);
         if (n_armor > 0) num_armor_types = n_armor;
 
+        read_categories();
+
         if (!tcp_connect(port)) {
             log_msg("[BridgeAI] cannot connect to Python");
             return -1;
@@ -649,8 +694,11 @@ EXPORT(int) handleEvent(int skirmishAIId, int topic, const void *data) {
             /* First contact: announce map size + armor type count, then terrain, then reset */
             obs_reset();
             obs_printf("{\"type\":\"ready\",\"frame\":%d,\"num_armor_types\":%d,\"map\":"
-                       "{\"size_x\":%.1f,\"size_z\":%.1f,\"name\":\"\"}}", /* name unused */
-                       frame, num_armor_types, map_x, map_z);
+                       "{\"size_x\":%.1f,\"size_z\":%.1f,\"name\":\"\"},"  /* name unused */
+                       "\"category_flags\":{\"VTOL\":%d,\"SHIP\":%d,\"HOVER\":%d,\"UNDERWATER\":%d,"
+                       "\"CANBEUW\":%d,\"SURFACE\":%d}}",
+                       frame, num_armor_types, map_x, map_z, category_aircraft, category_ship, category_hovercraft,
+                       category_underwater, category_amphibious, category_surface);
             tcp_send();
             send_terrain();
 

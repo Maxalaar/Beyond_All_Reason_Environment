@@ -10,7 +10,10 @@ covers combat only for now — placed units, no commanders, no factories, no res
 The interface follows PettingZoo's parallel API (reset, step, close, one dictionary entry per agent) without
 depending on it, so any reinforcement learning library can wrap it.
 
-Observation of an agent (dictionary of float32 arrays):
+Observation of an agent (dictionary of float32 arrays), described here for version 1. Its version
+(ObservationConfiguration.version) chooses the features; a version never changes once a policy was trained on it
+(tests/test_observation_versions.py). Each team of agents sees with its own ObservationConfiguration
+(Agent(observation=...), else the environment's): a policy plays with the observation it was trained on.
     Hierarchical structure: three levels of attention.
     Level 1 — per entity: chassis (static) + state (dynamic) + weapons → entity token.
     Level 2 — per category: entity tokens → category token (5 categories).
@@ -91,6 +94,12 @@ allyteam_id_normalized: relative alliance number / max(n_allyteams - 1, 1).
 Weapon features per slot: range_x/z, reload_decisions, aoe_fraction, is_paralyzed,
     damage_armor_0 … damage_armor_{NUMBER_OF_ARMOR_TYPES-1} (all in thousands).
 
+Version 2 adds, from the game's categories (BridgeAI):
+    chassis  is_aircraft, is_ship, is_hovercraft, is_underwater (submarines), is_amphibious;
+    weapons  targets_air, targets_surface, targets_underwater: whether the engine lets the weapon target such units
+             (its onlytargetcategory shares a category with one of them; under water, only a water weapon). A
+             preference (badtargetcategory) is not seen: a Pawn targets the air too, which it seldom hits.
+
 Positions are fractions of the map in [0, 1]. All other lengths (relative positions, distances,
 speeds, ranges, sight, AoE) are divided by DISTANCE_SCALE (a fixed constant in elmos) so the network
 sees a stable physical reference frame regardless of map size. Context features give the actual map
@@ -128,7 +137,11 @@ from .game import (
 from .game_extension import extension_game_name
 from .installation import build_bridge_ai
 from .match import RUNS_DIRECTORY, start_engine
-from .reinforcement_learning_environment_configuration import COMMANDS, ReinforcementLearningEnvironmentConfiguration
+from .reinforcement_learning_environment_configuration import (
+    COMMANDS,
+    ObservationConfiguration,
+    ReinforcementLearningEnvironmentConfiguration,
+)
 from .scenario import ScenarioConfiguration, spawn_positions
 from .start_script import FRAMES_PER_SECOND, MatchConfiguration
 from .units import COMMANDERS
@@ -146,6 +159,14 @@ DISTANCE_SCALE = 512.0
 # built before the engine starts; _start checks it against the count the engine reports.
 NUMBER_OF_ARMOR_TYPES = 15
 
+# Version 2 of the observation: what a unit is, and what a weapon can hit, from the game's categories (sent by the
+# BridgeAI: VTOL, SHIP, HOVER, UNDERWATER and CANBEUW for a unit, VTOL, SURFACE and UNDERWATER for the targets of a
+# weapon mount, its onlytargetcategory). An anti-aircraft weapon targets the air only, a torpedo under water.
+DOMAIN_FEATURES = ["is_aircraft", "is_ship", "is_hovercraft", "is_underwater", "is_amphibious"]
+TARGET_FEATURES = ["targets_air", "targets_surface", "targets_underwater"]
+# The categories they come from; the engine must know each one (_start).
+CATEGORIES = ("VTOL", "SHIP", "HOVER", "UNDERWATER", "CANBEUW", "SURFACE")
+
 CONTEXT_FEATURES = [
     "map_size_x_thousands",
     "map_size_z_thousands",
@@ -155,7 +176,7 @@ CONTEXT_FEATURES = [
 ]
 
 
-def chassis_feature_names(configuration: ReinforcementLearningEnvironmentConfiguration) -> list[str]:
+def chassis_feature_names(observation: ObservationConfiguration) -> list[str]:
     """Static features of any entity: health capacity, armor, mobility and scale."""
     return [
         "maximum_health_thousands",
@@ -167,6 +188,7 @@ def chassis_feature_names(configuration: ReinforcementLearningEnvironmentConfigu
         "sight_x",
         "sight_z",
         "can_move",
+        *(DOMAIN_FEATURES if observation.version >= 2 else []),
     ]
 
 
@@ -189,7 +211,7 @@ def state_feature_names() -> list[str]:
     ]
 
 
-def weapon_feature_names() -> list[str]:
+def weapon_feature_names(observation: ObservationConfiguration) -> list[str]:
     """Feature names for a single weapon slot."""
     return [
         "range_x",
@@ -198,14 +220,11 @@ def weapon_feature_names() -> list[str]:
         "aoe_fraction",
         "is_paralyzed",
         *(f"damage_armor_{i}" for i in range(NUMBER_OF_ARMOR_TYPES)),
+        *(TARGET_FEATURES if observation.version >= 2 else []),
     ]
 
 
-def _chassis_features(
-    unit: dict,
-    unit_type: dict,
-    configuration: ReinforcementLearningEnvironmentConfiguration,
-) -> list[float]:
+def _chassis_features(unit: dict, unit_type: dict, observation: ObservationConfiguration) -> list[float]:
     armor_t = int(unit_type.get("armor_type", 0))
     speed = unit_type.get("speed", 0.0)
     weapon_range = unit_type.get("weapon_range", 0.0)
@@ -220,6 +239,7 @@ def _chassis_features(
         sight / DISTANCE_SCALE,
         sight / DISTANCE_SCALE,
         float(unit_type.get("can_move", 1)),
+        *(float(unit_type.get(name, 0)) for name in (DOMAIN_FEATURES if observation.version >= 2 else [])),
     ]
 
 
@@ -254,7 +274,7 @@ def _state_features(
     ]
 
 
-def _weapon_features(weapon: dict, decision_interval: int) -> list[float]:
+def _weapon_features(weapon: dict, decision_interval: int, observation: ObservationConfiguration) -> list[float]:
     damage_per_type: list[float] = weapon.get("damage_per_type", [])
     return [
         weapon["range"] / DISTANCE_SCALE,
@@ -266,18 +286,19 @@ def _weapon_features(weapon: dict, decision_interval: int) -> list[float]:
             (float(damage_per_type[i]) / 1000.0 if i < len(damage_per_type) else 0.0)
             for i in range(NUMBER_OF_ARMOR_TYPES)
         ),
+        *(float(weapon.get(name, 0)) for name in (TARGET_FEATURES if observation.version >= 2 else [])),
     ]
 
 
 def _unit_weapons(
-    unit_type: dict, configuration: ReinforcementLearningEnvironmentConfiguration
+    unit_type: dict, observation: ObservationConfiguration, configuration: ReinforcementLearningEnvironmentConfiguration
 ) -> tuple[np.ndarray, np.ndarray]:
-    n_weapon = len(weapon_feature_names())
-    max_weapons = configuration.observation.maximum_weapons_per_unit
+    n_weapon = len(weapon_feature_names(observation))
+    max_weapons = observation.maximum_weapons_per_unit
     matrix = np.zeros((max_weapons, n_weapon), dtype=np.float32)
     mask = np.zeros(max_weapons, dtype=np.float32)
     for slot, weapon in enumerate(unit_type.get("weapons", [])[:max_weapons]):
-        matrix[slot] = _weapon_features(weapon, configuration.action.decision_interval_frames)
+        matrix[slot] = _weapon_features(weapon, configuration.action.decision_interval_frames, observation)
         mask[slot] = 1.0
     return matrix, mask
 
@@ -317,26 +338,29 @@ def encode_observation(
     configuration: ReinforcementLearningEnvironmentConfiguration,
     map_size: tuple[float, float],
     allyteams: list[int] | None = None,
+    observation_configuration: ObservationConfiguration | None = None,
 ) -> dict[str, np.ndarray]:
     """Observation of the agent whose unit is unit_id; zeros (and empty masks) when the unit is dead.
 
     ``allyteams`` gives the alliance of each team (default: the scenario's). Allies are the units of the agent's
-    alliance, enemies those of the other alliances, whose current orders are hidden.
+    alliance, enemies those of the other alliances, whose current orders are hidden. ``observation_configuration``:
+    what the agent sees (default: the environment's, configuration.observation).
     """
     if allyteams is None:
         allyteams = configuration.game.scenario.allyteams
-    n_chassis = len(chassis_feature_names(configuration))
+    seeing = observation_configuration or configuration.observation
+    n_chassis = len(chassis_feature_names(seeing))
     n_state = len(state_feature_names())
-    max_ally = configuration.observation.maximum_ally_units
-    max_enemy = configuration.observation.maximum_enemy_units
-    max_ally_bld = configuration.observation.maximum_ally_buildings
-    max_enemy_bld = configuration.observation.maximum_enemy_buildings
-    max_weapons = configuration.observation.maximum_weapons_per_unit
-    n_weapon = len(weapon_feature_names())
+    max_ally = seeing.maximum_ally_units
+    max_enemy = seeing.maximum_enemy_units
+    max_ally_bld = seeing.maximum_ally_buildings
+    max_enemy_bld = seeing.maximum_enemy_buildings
+    max_weapons = seeing.maximum_weapons_per_unit
+    n_weapon = len(weapon_feature_names(seeing))
     n_allyteams = len(set(allyteams))
     n_enemy_allyteams = max(n_allyteams - 1, 1)
-    max_units_per_enemy_at = configuration.observation.maximum_units_per_enemy_allyteam
-    max_bld_per_enemy_at = configuration.observation.maximum_buildings_per_enemy_allyteam
+    max_units_per_enemy_at = seeing.maximum_units_per_enemy_allyteam
+    max_bld_per_enemy_at = seeing.maximum_buildings_per_enemy_allyteam
     max_at0_units = 1 + max_ally  # self prepended before ally units
 
     observation: dict[str, np.ndarray] = {
@@ -414,9 +438,9 @@ def encode_observation(
         return u if relative_allyteam(u) == 0 else _hidden_orders(u)
 
     observer_type = unit_types_data.get(unit_name, {})
-    observation["self_chassis"][:] = _chassis_features(observer, observer_type, configuration)
+    observation["self_chassis"][:] = _chassis_features(observer, observer_type, seeing)
     observation["self_state"][:] = _state_features(observer, observer, configuration, map_size, 0.0)
-    observation["self_weapons"], observation["self_weapon_mask"] = _unit_weapons(observer_type, configuration)
+    observation["self_weapons"], observation["self_weapon_mask"] = _unit_weapons(observer_type, seeing, configuration)
     observation["context"][:] = _context_features(
         raw["episode_frame"],
         raw.get("frames_since_previous_decision", 0),
@@ -445,12 +469,12 @@ def encode_observation(
         for row, entity in enumerate(entities[:max_rows], start=row_offset):
             entity_type = unit_types_data.get(entity["unit"], {})
             at_norm = relative_allyteam(entity) / n_enemy_allyteams
-            observation[f"{prefix}_chassis"][row] = _chassis_features(entity, entity_type, configuration)
+            observation[f"{prefix}_chassis"][row] = _chassis_features(entity, entity_type, seeing)
             observation[f"{prefix}_state"][row] = _state_features(
                 seen(entity), observer, configuration, map_size, at_norm
             )
             observation[mask_key][row] = 1.0
-            weapons, weapon_mask = _unit_weapons(entity_type, configuration)
+            weapons, weapon_mask = _unit_weapons(entity_type, seeing, configuration)
             observation[f"{prefix}_weapons"][row] = weapons
             observation[f"{prefix}_weapon_mask"][row] = weapon_mask
 
@@ -473,6 +497,105 @@ def encode_observation(
         fill_rows(enemy_t_blds, f"allyteam{t}_buildings", f"allyteam{t}_building_mask", max_bld_per_enemy_at)
 
     return observation
+
+
+def observation_space(observation: ObservationConfiguration, n_allyteams: int) -> spaces.Dict:
+    """The observation of an agent seeing ``observation`` in a game of ``n_allyteams`` alliances."""
+    n_chassis = len(chassis_feature_names(observation))
+    n_state = len(state_feature_names())
+    max_ally = observation.maximum_ally_units
+    max_enemy = observation.maximum_enemy_units
+    max_ally_bld = observation.maximum_ally_buildings
+    max_enemy_bld = observation.maximum_enemy_buildings
+    max_weapons = observation.maximum_weapons_per_unit
+    n_weapon = len(weapon_feature_names(observation))
+    terrain_w, terrain_h = observation.terrain_resolution
+    max_at0_units = 1 + max_ally
+    max_units_per_enemy_at = observation.maximum_units_per_enemy_allyteam
+    max_bld_per_enemy_at = observation.maximum_buildings_per_enemy_allyteam
+
+    critic_spaces: dict = {
+        "allyteam0_units_chassis": spaces.Box(-np.inf, np.inf, (max_at0_units, n_chassis), np.float32),
+        "allyteam0_units_state": spaces.Box(-np.inf, np.inf, (max_at0_units, n_state), np.float32),
+        "allyteam0_unit_mask": spaces.Box(0, 1, (max_at0_units,), np.float32),
+        "allyteam0_units_weapons": spaces.Box(-np.inf, np.inf, (max_at0_units, max_weapons, n_weapon), np.float32),
+        "allyteam0_units_weapon_mask": spaces.Box(0, 1, (max_at0_units, max_weapons), np.float32),
+        "allyteam0_buildings_chassis": spaces.Box(-np.inf, np.inf, (max_ally_bld, n_chassis), np.float32),
+        "allyteam0_buildings_state": spaces.Box(-np.inf, np.inf, (max_ally_bld, n_state), np.float32),
+        "allyteam0_building_mask": spaces.Box(0, 1, (max_ally_bld,), np.float32),
+        "allyteam0_buildings_weapons": spaces.Box(
+            -np.inf, np.inf, (max_ally_bld, max_weapons, n_weapon), np.float32
+        ),
+        "allyteam0_buildings_weapon_mask": spaces.Box(0, 1, (max_ally_bld, max_weapons), np.float32),
+    }
+    for t in range(1, n_allyteams):
+        critic_spaces.update(
+            {
+                f"allyteam{t}_units_chassis": spaces.Box(
+                    -np.inf, np.inf, (max_units_per_enemy_at, n_chassis), np.float32
+                ),
+                f"allyteam{t}_units_state": spaces.Box(
+                    -np.inf, np.inf, (max_units_per_enemy_at, n_state), np.float32
+                ),
+                f"allyteam{t}_unit_mask": spaces.Box(0, 1, (max_units_per_enemy_at,), np.float32),
+                f"allyteam{t}_units_weapons": spaces.Box(
+                    -np.inf, np.inf, (max_units_per_enemy_at, max_weapons, n_weapon), np.float32
+                ),
+                f"allyteam{t}_units_weapon_mask": spaces.Box(
+                    0, 1, (max_units_per_enemy_at, max_weapons), np.float32
+                ),
+                f"allyteam{t}_buildings_chassis": spaces.Box(
+                    -np.inf, np.inf, (max_bld_per_enemy_at, n_chassis), np.float32
+                ),
+                f"allyteam{t}_buildings_state": spaces.Box(
+                    -np.inf, np.inf, (max_bld_per_enemy_at, n_state), np.float32
+                ),
+                f"allyteam{t}_building_mask": spaces.Box(0, 1, (max_bld_per_enemy_at,), np.float32),
+                f"allyteam{t}_buildings_weapons": spaces.Box(
+                    -np.inf, np.inf, (max_bld_per_enemy_at, max_weapons, n_weapon), np.float32
+                ),
+                f"allyteam{t}_buildings_weapon_mask": spaces.Box(
+                    0, 1, (max_bld_per_enemy_at, max_weapons), np.float32
+                ),
+            }
+        )
+
+    return spaces.Dict(
+        {
+            "self_chassis": spaces.Box(-np.inf, np.inf, (n_chassis,), np.float32),
+            "self_state": spaces.Box(-np.inf, np.inf, (n_state,), np.float32),
+            "self_weapons": spaces.Box(-np.inf, np.inf, (max_weapons, n_weapon), np.float32),
+            "self_weapon_mask": spaces.Box(0, 1, (max_weapons,), np.float32),
+            "ally_units_chassis": spaces.Box(-np.inf, np.inf, (max_ally, n_chassis), np.float32),
+            "ally_units_state": spaces.Box(-np.inf, np.inf, (max_ally, n_state), np.float32),
+            "ally_unit_mask": spaces.Box(0, 1, (max_ally,), np.float32),
+            "ally_units_weapons": spaces.Box(-np.inf, np.inf, (max_ally, max_weapons, n_weapon), np.float32),
+            "ally_units_weapon_mask": spaces.Box(0, 1, (max_ally, max_weapons), np.float32),
+            "ally_buildings_chassis": spaces.Box(-np.inf, np.inf, (max_ally_bld, n_chassis), np.float32),
+            "ally_buildings_state": spaces.Box(-np.inf, np.inf, (max_ally_bld, n_state), np.float32),
+            "ally_building_mask": spaces.Box(0, 1, (max_ally_bld,), np.float32),
+            "ally_buildings_weapons": spaces.Box(
+                -np.inf, np.inf, (max_ally_bld, max_weapons, n_weapon), np.float32
+            ),
+            "ally_buildings_weapon_mask": spaces.Box(0, 1, (max_ally_bld, max_weapons), np.float32),
+            "enemy_units_chassis": spaces.Box(-np.inf, np.inf, (max_enemy, n_chassis), np.float32),
+            "enemy_units_state": spaces.Box(-np.inf, np.inf, (max_enemy, n_state), np.float32),
+            "enemy_unit_mask": spaces.Box(0, 1, (max_enemy,), np.float32),
+            "enemy_units_weapons": spaces.Box(-np.inf, np.inf, (max_enemy, max_weapons, n_weapon), np.float32),
+            "enemy_units_weapon_mask": spaces.Box(0, 1, (max_enemy, max_weapons), np.float32),
+            "enemy_buildings_chassis": spaces.Box(-np.inf, np.inf, (max_enemy_bld, n_chassis), np.float32),
+            "enemy_buildings_state": spaces.Box(-np.inf, np.inf, (max_enemy_bld, n_state), np.float32),
+            "enemy_building_mask": spaces.Box(0, 1, (max_enemy_bld,), np.float32),
+            "enemy_buildings_weapons": spaces.Box(
+                -np.inf, np.inf, (max_enemy_bld, max_weapons, n_weapon), np.float32
+            ),
+            "enemy_buildings_weapon_mask": spaces.Box(0, 1, (max_enemy_bld, max_weapons), np.float32),
+            "context": spaces.Box(-np.inf, np.inf, (len(CONTEXT_FEATURES),), np.float32),
+            "command_mask": spaces.Box(0, 1, (len(COMMANDS),), np.float32),
+            "terrain": spaces.Box(-np.inf, np.inf, (terrain_h, terrain_w, 4), np.float32),
+            **critic_spaces,
+        }
+    )
 
 
 def side_defeated(units: list[dict], teams: set[int], scenario: ScenarioConfiguration) -> bool:
@@ -587,108 +710,19 @@ class ReinforcementLearningEnvironment:
             self.agent_teams += [team_index] * len(names)
         self._allyteams = scenario.allyteams
 
-        n_chassis = len(chassis_feature_names(self.configuration))
-        n_state = len(state_feature_names())
-        max_ally = self.configuration.observation.maximum_ally_units
-        max_enemy = self.configuration.observation.maximum_enemy_units
-        max_ally_bld = self.configuration.observation.maximum_ally_buildings
-        max_enemy_bld = self.configuration.observation.maximum_enemy_buildings
-        max_weapons = self.configuration.observation.maximum_weapons_per_unit
-        n_weapon = len(weapon_feature_names())
-        terrain_w, terrain_h = self.configuration.observation.terrain_resolution
-        n_allyteams = scenario.number_of_allyteams
-        max_at0_units = 1 + max_ally
-        max_units_per_enemy_at = self.configuration.observation.maximum_units_per_enemy_allyteam
-        max_bld_per_enemy_at = self.configuration.observation.maximum_buildings_per_enemy_allyteam
-
-        critic_spaces: dict = {
-            "allyteam0_units_chassis": spaces.Box(-np.inf, np.inf, (max_at0_units, n_chassis), np.float32),
-            "allyteam0_units_state": spaces.Box(-np.inf, np.inf, (max_at0_units, n_state), np.float32),
-            "allyteam0_unit_mask": spaces.Box(0, 1, (max_at0_units,), np.float32),
-            "allyteam0_units_weapons": spaces.Box(-np.inf, np.inf, (max_at0_units, max_weapons, n_weapon), np.float32),
-            "allyteam0_units_weapon_mask": spaces.Box(0, 1, (max_at0_units, max_weapons), np.float32),
-            "allyteam0_buildings_chassis": spaces.Box(-np.inf, np.inf, (max_ally_bld, n_chassis), np.float32),
-            "allyteam0_buildings_state": spaces.Box(-np.inf, np.inf, (max_ally_bld, n_state), np.float32),
-            "allyteam0_building_mask": spaces.Box(0, 1, (max_ally_bld,), np.float32),
-            "allyteam0_buildings_weapons": spaces.Box(
-                -np.inf, np.inf, (max_ally_bld, max_weapons, n_weapon), np.float32
-            ),
-            "allyteam0_buildings_weapon_mask": spaces.Box(0, 1, (max_ally_bld, max_weapons), np.float32),
+        # The observation of each team of agents (ReinforcementLearningEnvironmentConfiguration.team_observation).
+        self._team_observations = {team: self.configuration.team_observation(team) for team in game.agent_teams}
+        self._observation_spaces = {
+            team: observation_space(observation, scenario.number_of_allyteams)
+            for team, observation in self._team_observations.items()
         }
-        for t in range(1, n_allyteams):
-            critic_spaces.update(
-                {
-                    f"allyteam{t}_units_chassis": spaces.Box(
-                        -np.inf, np.inf, (max_units_per_enemy_at, n_chassis), np.float32
-                    ),
-                    f"allyteam{t}_units_state": spaces.Box(
-                        -np.inf, np.inf, (max_units_per_enemy_at, n_state), np.float32
-                    ),
-                    f"allyteam{t}_unit_mask": spaces.Box(0, 1, (max_units_per_enemy_at,), np.float32),
-                    f"allyteam{t}_units_weapons": spaces.Box(
-                        -np.inf, np.inf, (max_units_per_enemy_at, max_weapons, n_weapon), np.float32
-                    ),
-                    f"allyteam{t}_units_weapon_mask": spaces.Box(
-                        0, 1, (max_units_per_enemy_at, max_weapons), np.float32
-                    ),
-                    f"allyteam{t}_buildings_chassis": spaces.Box(
-                        -np.inf, np.inf, (max_bld_per_enemy_at, n_chassis), np.float32
-                    ),
-                    f"allyteam{t}_buildings_state": spaces.Box(
-                        -np.inf, np.inf, (max_bld_per_enemy_at, n_state), np.float32
-                    ),
-                    f"allyteam{t}_building_mask": spaces.Box(0, 1, (max_bld_per_enemy_at,), np.float32),
-                    f"allyteam{t}_buildings_weapons": spaces.Box(
-                        -np.inf, np.inf, (max_bld_per_enemy_at, max_weapons, n_weapon), np.float32
-                    ),
-                    f"allyteam{t}_buildings_weapon_mask": spaces.Box(
-                        0, 1, (max_bld_per_enemy_at, max_weapons), np.float32
-                    ),
-                }
-            )
-
-        self._observation_space = spaces.Dict(
-            {
-                "self_chassis": spaces.Box(-np.inf, np.inf, (n_chassis,), np.float32),
-                "self_state": spaces.Box(-np.inf, np.inf, (n_state,), np.float32),
-                "self_weapons": spaces.Box(-np.inf, np.inf, (max_weapons, n_weapon), np.float32),
-                "self_weapon_mask": spaces.Box(0, 1, (max_weapons,), np.float32),
-                "ally_units_chassis": spaces.Box(-np.inf, np.inf, (max_ally, n_chassis), np.float32),
-                "ally_units_state": spaces.Box(-np.inf, np.inf, (max_ally, n_state), np.float32),
-                "ally_unit_mask": spaces.Box(0, 1, (max_ally,), np.float32),
-                "ally_units_weapons": spaces.Box(-np.inf, np.inf, (max_ally, max_weapons, n_weapon), np.float32),
-                "ally_units_weapon_mask": spaces.Box(0, 1, (max_ally, max_weapons), np.float32),
-                "ally_buildings_chassis": spaces.Box(-np.inf, np.inf, (max_ally_bld, n_chassis), np.float32),
-                "ally_buildings_state": spaces.Box(-np.inf, np.inf, (max_ally_bld, n_state), np.float32),
-                "ally_building_mask": spaces.Box(0, 1, (max_ally_bld,), np.float32),
-                "ally_buildings_weapons": spaces.Box(
-                    -np.inf, np.inf, (max_ally_bld, max_weapons, n_weapon), np.float32
-                ),
-                "ally_buildings_weapon_mask": spaces.Box(0, 1, (max_ally_bld, max_weapons), np.float32),
-                "enemy_units_chassis": spaces.Box(-np.inf, np.inf, (max_enemy, n_chassis), np.float32),
-                "enemy_units_state": spaces.Box(-np.inf, np.inf, (max_enemy, n_state), np.float32),
-                "enemy_unit_mask": spaces.Box(0, 1, (max_enemy,), np.float32),
-                "enemy_units_weapons": spaces.Box(-np.inf, np.inf, (max_enemy, max_weapons, n_weapon), np.float32),
-                "enemy_units_weapon_mask": spaces.Box(0, 1, (max_enemy, max_weapons), np.float32),
-                "enemy_buildings_chassis": spaces.Box(-np.inf, np.inf, (max_enemy_bld, n_chassis), np.float32),
-                "enemy_buildings_state": spaces.Box(-np.inf, np.inf, (max_enemy_bld, n_state), np.float32),
-                "enemy_building_mask": spaces.Box(0, 1, (max_enemy_bld,), np.float32),
-                "enemy_buildings_weapons": spaces.Box(
-                    -np.inf, np.inf, (max_enemy_bld, max_weapons, n_weapon), np.float32
-                ),
-                "enemy_buildings_weapon_mask": spaces.Box(0, 1, (max_enemy_bld, max_weapons), np.float32),
-                "context": spaces.Box(-np.inf, np.inf, (len(CONTEXT_FEATURES),), np.float32),
-                "command_mask": spaces.Box(0, 1, (len(COMMANDS),), np.float32),
-                "terrain": spaces.Box(-np.inf, np.inf, (terrain_h, terrain_w, 4), np.float32),
-                **critic_spaces,
-            }
-        )
         self._action_space = spaces.Dict(
             {"command": spaces.Discrete(len(COMMANDS)), "target": spaces.Box(0, 1, (2,), np.float32)}
         )
 
         self._map_size = (1.0, 1.0)
         # Height, slope and water; the fourth channel, visibility, depends on the alliance.
+        terrain_w, terrain_h = self.configuration.observation.terrain_resolution
         self._terrain = np.zeros((terrain_h, terrain_w, 3), dtype=np.float32)
         self._random = np.random.default_rng()
         self._episode = -1
@@ -699,7 +733,7 @@ class ReinforcementLearningEnvironment:
         self._initial: dict[int, tuple[float, float, int]] = {}
 
     def observation_space(self, agent: str) -> spaces.Dict:
-        return self._observation_space
+        return self._observation_spaces[self.agent_teams[self.possible_agents.index(agent)]]
 
     def action_space(self, agent: str) -> spaces.Dict:
         return self._action_space
@@ -821,6 +855,9 @@ class ReinforcementLearningEnvironment:
         self._reader = self._connection.makefile("r", encoding="utf-8")
         ready = self._receive()
         self._map_size = (float(ready["map"]["size_x"]), float(ready["map"]["size_z"]))
+        unknown = [name for name in CATEGORIES if not ready["category_flags"][name]]
+        if unknown:
+            raise RuntimeError(f"The game has no category {unknown}: the observation version 2 needs them.")
         engine_armor_types = int(ready.get("num_armor_types", NUMBER_OF_ARMOR_TYPES))
         if engine_armor_types != NUMBER_OF_ARMOR_TYPES:
             raise RuntimeError(
@@ -858,6 +895,7 @@ class ReinforcementLearningEnvironment:
                     self.configuration,
                     self._map_size,
                     self._allyteams,
+                    self._team_observations[self.agent_teams[index]],
                 )
                 observation["terrain"] = terrains[self._allyteams[self.agent_teams[index]]]
                 observations[agent] = observation
