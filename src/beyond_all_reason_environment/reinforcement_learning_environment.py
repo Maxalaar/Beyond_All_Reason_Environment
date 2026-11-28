@@ -173,6 +173,20 @@ TARGET_FEATURES = ["targets_air", "targets_surface", "targets_underwater"]
 COUNT_FEATURES = ["number_of_units", "number_of_buildings", "number_of_vital_units"]
 
 
+def _drawn(entities: list[dict], rows: int, is_vital, seed: tuple) -> list[dict]:
+    """The entities a critic list of ``rows`` rows keeps (version 3): all when they fit; else the vital ones first,
+    then the others drawn at random, from ``seed`` (episode, frame, alliance, kind): every unit of an alliance gets
+    the same draw, and a game played again the same observations. In their order of ``entities``."""
+    if len(entities) <= rows:
+        return entities
+    vital = [index for index, entity in enumerate(entities) if is_vital(entity)][:rows]
+    others = [index for index in range(len(entities)) if index not in set(vital)]
+    seed_numbers = [int(value) if isinstance(value, (int, np.integer)) else sum(map(ord, str(value))) for value in seed]
+    random = np.random.default_rng(seed_numbers)
+    chosen = random.choice(others, size=rows - len(vital), replace=False).tolist() if rows > len(vital) else []
+    return [entities[index] for index in sorted([*vital, *chosen])]
+
+
 def _counts(units: list[dict], buildings: list[dict], is_vital) -> list[float]:
     """COUNT_FEATURES of a group: its units, its buildings, the vital ones among both."""
     vital = sum(1 for entity in (*units, *buildings) if is_vital(entity))
@@ -230,6 +244,22 @@ def state_feature_names(observation: ObservationConfiguration) -> list[str]:
         "target_z",
         *(TEAM_INDICATOR_FEATURES if observation.version <= 2 else []),
     ]
+
+
+# The state features that need an observing unit: the critic of version 3 has none (critic_state_feature_names).
+OBSERVER_RELATIVE_FEATURES = ["relative_x", "relative_z", "distance"]
+
+
+def critic_state_feature_names(observation: ObservationConfiguration) -> list[str]:
+    """The state features of the critic's entities: from version 3, without OBSERVER_RELATIVE_FEATURES."""
+    names = state_feature_names(observation)
+    if observation.version <= 2:
+        return names
+    return [name for name in names if name not in OBSERVER_RELATIVE_FEATURES]
+
+
+def _is_critic(group: str) -> bool:
+    return group.startswith(("allyteam", "critic_"))
 
 
 def weapon_feature_names(observation: ObservationConfiguration) -> list[str]:
@@ -411,6 +441,7 @@ def _shapes(observation: ObservationConfiguration, n_allyteams: int) -> dict[str
     """Every key of the observation (the terrain apart, added by the environment) and its shape, in order."""
     n_chassis = len(chassis_feature_names(observation))
     n_state = len(state_feature_names(observation))
+    n_critic_state = len(critic_state_feature_names(observation))
     max_weapons = observation.maximum_weapons_per_unit
     n_weapon = len(weapon_feature_names(observation))
     self_prefix = _self_prefix(observation)
@@ -424,13 +455,14 @@ def _shapes(observation: ObservationConfiguration, n_allyteams: int) -> dict[str
 
     def add_lists(names: list[str]) -> None:
         for group in names:
+            width = n_critic_state if _is_critic(group) else n_state
             for kind, rows in zip(("units", "buildings"), groups[group], strict=True):
-                for suffix, shape in _entity_list_shapes(rows, n_chassis, n_state, max_weapons, n_weapon).items():
+                for suffix, shape in _entity_list_shapes(rows, n_chassis, width, max_weapons, n_weapon).items():
                     shapes[f"{group}_{kind}_{suffix}"] = shape
                     if suffix == "state":  # the mask after the state, as the keys always were
                         shapes[_mask_key(group, kind)] = (rows,)
 
-    actor = [group for group in groups if not group.startswith(("allyteam", "critic_"))]
+    actor = [group for group in groups if not _is_critic(group)]
     add_lists(actor)
     shapes["context"] = (len(CONTEXT_FEATURES),)
     shapes["command_mask"] = (len(COMMANDS),)
@@ -522,35 +554,58 @@ def encode_observation(
     enemy_alliances = {
         t: units_and_buildings([u for u in enemies if relative_allyteam(u) == t]) for t in range(1, n_allyteams)
     }
-    critic_ally = ([observer, *allies[0]], allies[1])  # the unit itself in row 0
     # The entities of each group, before truncation: (units, buildings).
     if seeing.version <= 2:
         members = {
             "ally": allies,
             "enemy": units_and_buildings(enemies),
-            "allyteam0": critic_ally,
+            "allyteam0": ([observer, *allies[0]], allies[1]),  # the unit itself in row 0
             **{f"allyteam{t}": enemy_alliances[t] for t in range(1, n_allyteams)},
         }
     else:
+        # The critic sees from no unit: each alliance whole, in the order of the unit numbers.
+        def by_identifier(entities: list[dict]) -> tuple[list[dict], list[dict]]:
+            return (
+                sorted([u for u in entities if is_mobile(u)], key=lambda u: u["id"]),
+                sorted([u for u in entities if not is_mobile(u)], key=lambda u: u["id"]),
+            )
+
         members = {
             "actor_ally_alliance": allies,
             **{f"actor_enemy_alliance_{t}": enemy_alliances[t] for t in range(1, n_allyteams)},
-            "critic_ally_alliance": critic_ally,
-            **{f"critic_enemy_alliance_{t}": enemy_alliances[t] for t in range(1, n_allyteams)},
+            "critic_ally_alliance": by_identifier([u for u in raw["units"] if relative_allyteam(u) == 0]),
+            **{
+                f"critic_enemy_alliance_{t}": by_identifier([u for u in enemies if relative_allyteam(u) == t])
+                for t in range(1, n_allyteams)
+            },
         }
+    # The absolute alliance of each relative one: the seed of the critic's draws.
+    absolute = {relative_number: allyteam for allyteam, relative_number in relative.items()}
+    critic_relative_state = [
+        index
+        for index, name in enumerate(state_feature_names(seeing))
+        if name not in critic_state_feature_names(seeing)
+    ]
 
     for group, (rows_of_units, rows_of_buildings) in _groups(seeing, n_allyteams).items():
         if group not in members:  # an enemy alliance slot of no alliance: empty
             continue
+        drawn = seeing.version >= 3 and _is_critic(group)
         for kind, entities, rows in zip(("units", "buildings"), members[group], (rows_of_units, rows_of_buildings)):
             prefix = f"{group}_{kind}"
-            for row, entity in enumerate(entities[:rows]):
+            if drawn:
+                alliance = 0 if group == "critic_ally_alliance" else int(group.rsplit("_", 1)[1])
+                kept = _drawn(entities, rows, is_vital, (raw["episode"], raw["episode_frame"], absolute[alliance], kind))
+            else:
+                kept = entities[:rows]
+            for row, entity in enumerate(kept):
                 entity_type = unit_types_data.get(entity["unit"], {})
                 at_norm = relative_allyteam(entity) / n_enemy_allyteams
                 observation[f"{prefix}_chassis"][row] = _chassis_features(entity, entity_type, seeing, is_vital(entity))
-                observation[f"{prefix}_state"][row] = _state_features(
-                    seen(entity), observer, configuration, map_size, seeing, at_norm
-                )
+                state = _state_features(seen(entity), observer, configuration, map_size, seeing, at_norm)
+                if drawn:  # no observer: the features relative to the unit go
+                    state = [value for index, value in enumerate(state) if index not in critic_relative_state]
+                observation[f"{prefix}_state"][row] = state
                 observation[_mask_key(group, kind)][row] = 1.0
                 observation[f"{prefix}_weapons"][row], observation[f"{prefix}_weapon_mask"][row] = _unit_weapons(
                     entity_type, seeing, configuration

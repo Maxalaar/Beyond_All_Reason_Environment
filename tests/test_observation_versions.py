@@ -12,6 +12,7 @@ from beyond_all_reason_environment.game import GameConfiguration
 from beyond_all_reason_environment.reinforcement_learning_environment import (
     ReinforcementLearningEnvironment,
     chassis_feature_names,
+    critic_state_feature_names,
     encode_observation,
     state_feature_names,
     weapon_feature_names,
@@ -159,13 +160,11 @@ RAW_WITH_COMMANDERS = {
 
 
 def version_2_name(key: str) -> str | None:
-    """The key of version 2 holding the same entities as ``key`` of version 3; None for the actor's enemies."""
+    """The key of version 2 holding the same entities as ``key`` of version 3; None for the actor's enemies and the
+    critic (who sees from no unit in version 3)."""
     for new, old in (
         ("actor_self_", "self_"),
         ("actor_ally_alliance_", "ally_"),
-        ("critic_ally_alliance_", "allyteam0_"),
-        ("critic_enemy_alliance_1_", "allyteam1_"),
-        ("critic_enemy_alliance_2_", "allyteam2_"),
     ):
         if key.startswith(new):
             return old + key[len(new) :]
@@ -191,7 +190,7 @@ def test_version_3_is_version_2_with_is_vital_and_without_the_team_indicator():
         width = values.shape[-1] - 1 if key.endswith("_chassis") else values.shape[-1]
         assert np.array_equal(values[..., :width], second[old][..., :width]), key
         compared += 1
-    assert compared == 4 + 2 * 5 + 2 * 3 * 5 + 2  # self, the ally alliance's 2 lists, the critic's 6, context, mask
+    assert compared == 4 + 2 * 5 + 2  # self, the ally alliance's 2 lists, context, command_mask
 
     def vital_units(observation, group):
         mask = observation[f"{group}_unit_mask"] == 1
@@ -258,7 +257,7 @@ def test_version_3_counts_every_list_before_its_truncation():
     assert counts("actor_ally_alliance") == [4, 0, 1]  # units 2, 3, 4 and the commander 9
     assert counts("actor_enemy_alliance_1") == [3, 1, 1]  # team 2: units 5, 6, the commander 10, the building 7
     assert counts("actor_enemy_alliance_2") == [1, 0, 0]  # team 3: unit 8
-    assert counts("critic_ally_alliance") == [5, 0, 1]  # the observer and its allies
+    assert counts("critic_ally_alliance") == [5, 0, 1]  # the whole alliance, the observer among them
     assert counts("critic_enemy_alliance_1") == [3, 1, 1]
     assert counts("critic_enemy_alliance_2") == [1, 0, 0]
     assert observation["actor_ally_alliance_unit_mask"].sum() == 1  # the lists themselves are cut
@@ -269,3 +268,57 @@ def test_version_3_counts_every_list_before_its_truncation():
     assert not any(
         key.endswith("_counts") for key in encode_observation(RAW_WITH_COMMANDERS, OBSERVER, "armpw", version_2, MAP_SIZE)
     )
+
+
+def test_version_3_critic_sees_from_no_unit():
+    with_rule = commander_arena(commander_death_ends_game=True)
+    critic_keys = [key for key in observation_space_keys(with_rule) if key.startswith("critic_")]
+    # Units 1, 2 and 3 are of the same alliance (team 0), unit 4 of the allied team 1.
+    seen_by = {
+        unit: encode_observation(RAW_WITH_COMMANDERS, unit, name, with_rule, MAP_SIZE)
+        for unit, name in ((1, "armpw"), (3, "armstump"), (4, "armpw"))
+    }
+    for key in critic_keys:
+        assert np.array_equal(seen_by[1][key], seen_by[3][key]), key
+        assert np.array_equal(seen_by[1][key], seen_by[4][key]), key
+
+    names = critic_state_feature_names(with_rule.observation)
+    assert names == [n for n in state_feature_names(with_rule.observation) if n not in ("relative_x", "relative_z", "distance")]
+    observation = seen_by[1]
+    assert observation["critic_ally_alliance_units_state"].shape[-1] == len(names)
+    # The whole alliance, in the order of the unit numbers: 1, 2, 3, 4 (team 1), then the commander 9.
+    xs = observation["critic_ally_alliance_units_state"][:, names.index("x")]
+    assert xs[:5].tolist() == pytest.approx([0.30, 0.32, 0.25, 0.28, 0.32])
+
+
+def observation_space_keys(configuration):
+    return set(ReinforcementLearningEnvironment(configuration).observation_space("team0_unit_0"))
+
+
+def test_version_3_critic_keeps_the_vital_units_and_draws_the_others_the_same_for_its_alliance():
+    with_rule = commander_arena(commander_death_ends_game=True)
+    # Two rows for the 5 units of the alliance (1, 2, 3, 4 and the commander 9), and for the 3 of enemy alliance 1.
+    cut = replace(
+        with_rule,
+        observation=replace(with_rule.observation, maximum_ally_units=1, maximum_units_per_enemy_allyteam=2),
+    )
+    names = chassis_feature_names(cut.observation)
+    kept = {}
+    for unit, name in ((1, "armpw"), (2, "armpw"), (3, "armstump")):
+        observation = encode_observation(RAW_WITH_COMMANDERS, unit, name, cut, MAP_SIZE)
+        for group in ("critic_ally_alliance", "critic_enemy_alliance_1"):
+            chassis = observation[f"{group}_units_chassis"]
+            assert observation[f"{group}_unit_mask"].tolist() == [1, 1]
+            assert chassis[:, names.index("is_vital")].sum() == 1  # the commander is always kept
+        kept[unit] = observation["critic_ally_alliance_units_state"].copy()
+        assert np.expm1(observation["critic_ally_alliance_counts"]).round().tolist() == [5, 0, 1]  # before the draw
+    assert np.array_equal(kept[1], kept[2]) and np.array_equal(kept[1], kept[3])  # one draw for the alliance
+
+    # Another moment of the game, another draw: over 20 frames, the unit kept beside the commander changes.
+    states = {
+        encode_observation({**RAW_WITH_COMMANDERS, "episode_frame": frame}, 1, "armpw", cut, MAP_SIZE)[
+            "critic_ally_alliance_units_state"
+        ].tobytes()
+        for frame in range(0, 20 * 32, 32)
+    }
+    assert len(states) > 1
