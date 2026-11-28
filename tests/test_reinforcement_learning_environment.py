@@ -440,6 +440,10 @@ def test_a_whole_team_wins_or_loses_together_also_its_dead_units(monkeypatch):
     assert set(environment.agents) == set(survivors) == set(observations) == set(informations)
     assert set(rewards) == set(environment.possible_agents) and not any(rewards.values())
     assert not any(terminations.values()) and not any(truncations.values())
+    # Those dead can be observed, for an adapter that ends them at once: the environment's own observations of the
+    # current state (a dead unit's: test_dead_agent_gets_an_empty_observation_and_masks_follow_the_configuration).
+    dead = sorted(set(environment.possible_agents) - set(survivors))
+    assert environment.final_observations(dead) == dict.fromkeys(dead, "observation")
 
     # The enemy commander dies: every agent has its team's reward and the end of the episode, also the dead ones.
     end = raw_observation([commanders[0], *pawns])

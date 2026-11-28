@@ -912,6 +912,11 @@ class ReinforcementLearningEnvironment:
         merge_commands(raw)
         return raw
 
+    def final_observations(self, agents: list[str]) -> dict[str, dict[str, np.ndarray]]:
+        """The observations of ``agents`` in the last state received, those of dead units included (zeros, with their
+        command_mask): for an RLlib adapter that ends an agent at its unit's death."""
+        return self._observations(self._previous, agents)
+
     def _observations(self, raw: dict, agents: list[str]) -> dict[str, dict[str, np.ndarray]]:
         resolution = self.configuration.observation.terrain_resolution
         # Terrain with the visibility of each alliance that has agents, shared by its agents.
