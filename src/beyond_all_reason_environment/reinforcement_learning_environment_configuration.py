@@ -30,7 +30,7 @@ COMMANDS = ("continue", "move", "fight", "attack", "stop")
 # The versions of the observation, the features each one gives (reinforcement_learning_environment.py). A version
 # never changes once a policy was trained on it: a new feature makes a new version, and the policies of the old ones
 # still play.
-OBSERVATION_VERSIONS = (1, 2)
+OBSERVATION_VERSIONS = (1, 2, 3)
 
 
 @dataclass
@@ -43,7 +43,9 @@ class ObservationConfiguration:
 
     # Which features (OBSERVATION_VERSIONS). 1: the observation of every policy trained before 2026-11-08. 2: version 1,
     # and what a unit is (aircraft, ship, hovercraft, submarine, amphibious) and what each weapon can hit (air,
-    # surface, under water), from the game's own categories.
+    # surface, under water), from the game's own categories. 3 (under construction, 2026-11-28, not frozen until its
+    # plan is done: documentation/todo.md of Beyond_All_Reason_Reinforcement_Learning): version 2, and whether a unit
+    # is vital (is_vital).
     version: int = 1
     # Actor observation: units of the agent's alliance (other than its own), and of all enemy alliances combined.
     maximum_ally_units: int | None = None

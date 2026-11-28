@@ -128,3 +128,57 @@ def test_version_2_is_version_1_and_what_units_are_and_what_weapons_hit():
     assert second["enemy_buildings_chassis"][0, chassis.index("is_aircraft")] == 1
     space = ReinforcementLearningEnvironment(version_2).observation_space("team0_unit_0")
     assert all(space[key].shape == values.shape for key, values in second.items())
+
+
+def commander_arena(commander_death_ends_game: bool) -> ReinforcementLearningEnvironmentConfiguration:
+    """observation_fixture's game with a commander placed in each alliance, the commander rule on or off."""
+    teams = [
+        replace(team, units={**team.units, "armcom": 1}) if index in (0, 2, 3) else team
+        for index, team in enumerate(SCENARIO.teams)
+    ]
+    scenario = replace(SCENARIO, teams=teams, commander_death_ends_game=commander_death_ends_game)
+    base = configuration()
+    return replace(
+        base,
+        game=replace(base.game, scenario=scenario),
+        observation=replace(base.observation, version=3, maximum_ally_units=4, maximum_enemy_units=5),
+    )
+
+
+def test_version_3_is_version_2_and_whether_a_unit_is_vital():
+    # An allied commander (team 0) and an enemy one (team 2); the observer is a Pawn.
+    raw = {
+        **RAW,
+        "units": [
+            *RAW["units"],
+            {**RAW["units"][1], "id": 9, "unit": "armcom"},
+            {**RAW["units"][4], "id": 10, "unit": "armcom"},
+        ],
+        "unit_types": {**RAW["unit_types"], "armcom": RAW["unit_types"]["armstump"]},
+    }
+    with_rule = commander_arena(commander_death_ends_game=True)
+    version_2 = replace(with_rule, observation=replace(with_rule.observation, version=2))
+    chassis = chassis_feature_names(with_rule.observation)
+
+    assert chassis == [*chassis_feature_names(version_2.observation), "is_vital"]
+    second = encode_observation(raw, OBSERVER, "armpw", version_2, MAP_SIZE)
+    third = encode_observation(raw, OBSERVER, "armpw", with_rule, MAP_SIZE)
+    for key, values in second.items():
+        assert np.array_equal(third[key][..., : values.shape[-1]], values), key
+
+    def vital_units(observation, category):
+        mask = observation[f"{category}_unit_mask"] == 1
+        return observation[f"{category}_units_chassis"][mask, -1].tolist()
+
+    assert third["self_chassis"][-1] == 0  # a Pawn
+    # Rows are sorted by distance: the commander copies the position of the unit it was made from.
+    assert sorted(vital_units(third, "ally")) == [0, 0, 0, 1]
+    assert sorted(vital_units(third, "enemy")) == [0, 0, 0, 1]
+    assert sorted(vital_units(third, "allyteam1")) == [0, 0, 1]
+    space = ReinforcementLearningEnvironment(with_rule).observation_space("team0_unit_0")
+    assert all(space[key].shape == values.shape for key, values in third.items())
+
+    # Without the commander rule, a commander is a unit like the others.
+    without_rule = encode_observation(raw, OBSERVER, "armpw", commander_arena(False), MAP_SIZE)
+    assert vital_units(without_rule, "ally") == [0, 0, 0, 0]
+    assert vital_units(without_rule, "enemy") == [0, 0, 0, 0]

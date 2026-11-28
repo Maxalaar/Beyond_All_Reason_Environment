@@ -164,6 +164,9 @@ NUMBER_OF_ARMOR_TYPES = 15
 # weapon mount, its onlytargetcategory). An anti-aircraft weapon targets the air only, a torpedo under water.
 DOMAIN_FEATURES = ["is_aircraft", "is_ship", "is_hovercraft", "is_underwater", "is_amphibious"]
 TARGET_FEATURES = ["targets_air", "targets_surface", "targets_underwater"]
+# Version 3: whether its alliance loses once it has none left (a commander, with
+# scenario.commander_death_ends_game): what the alliance must protect, or destroy at the enemy's.
+VITAL_FEATURES = ["is_vital"]
 # The categories they come from; the engine must know each one (_start).
 CATEGORIES = ("VTOL", "SHIP", "HOVER", "UNDERWATER", "CANBEUW", "SURFACE")
 
@@ -189,6 +192,7 @@ def chassis_feature_names(observation: ObservationConfiguration) -> list[str]:
         "sight_z",
         "can_move",
         *(DOMAIN_FEATURES if observation.version >= 2 else []),
+        *(VITAL_FEATURES if observation.version >= 3 else []),
     ]
 
 
@@ -224,7 +228,9 @@ def weapon_feature_names(observation: ObservationConfiguration) -> list[str]:
     ]
 
 
-def _chassis_features(unit: dict, unit_type: dict, observation: ObservationConfiguration) -> list[float]:
+def _chassis_features(
+    unit: dict, unit_type: dict, observation: ObservationConfiguration, is_vital: bool
+) -> list[float]:
     armor_t = int(unit_type.get("armor_type", 0))
     speed = unit_type.get("speed", 0.0)
     weapon_range = unit_type.get("weapon_range", 0.0)
@@ -240,6 +246,7 @@ def _chassis_features(unit: dict, unit_type: dict, observation: ObservationConfi
         sight / DISTANCE_SCALE,
         float(unit_type.get("can_move", 1)),
         *(float(unit_type.get(name, 0)) for name in (DOMAIN_FEATURES if observation.version >= 2 else [])),
+        *([float(is_vital)] if observation.version >= 3 else []),
     ]
 
 
@@ -434,11 +441,15 @@ def encode_observation(
     def relative_allyteam(u: dict) -> int:
         return relative[allyteams[u["team"]]]
 
+    def is_vital(u: dict) -> bool:
+        """Its alliance loses once it has none left (side_defeated)."""
+        return configuration.game.scenario.commander_death_ends_game and u["unit"] in COMMANDERS
+
     def seen(u: dict) -> dict:
         return u if relative_allyteam(u) == 0 else _hidden_orders(u)
 
     observer_type = unit_types_data.get(unit_name, {})
-    observation["self_chassis"][:] = _chassis_features(observer, observer_type, seeing)
+    observation["self_chassis"][:] = _chassis_features(observer, observer_type, seeing, is_vital(observer))
     observation["self_state"][:] = _state_features(observer, observer, configuration, map_size, 0.0)
     observation["self_weapons"], observation["self_weapon_mask"] = _unit_weapons(observer_type, seeing, configuration)
     observation["context"][:] = _context_features(
@@ -469,7 +480,7 @@ def encode_observation(
         for row, entity in enumerate(entities[:max_rows], start=row_offset):
             entity_type = unit_types_data.get(entity["unit"], {})
             at_norm = relative_allyteam(entity) / n_enemy_allyteams
-            observation[f"{prefix}_chassis"][row] = _chassis_features(entity, entity_type, seeing)
+            observation[f"{prefix}_chassis"][row] = _chassis_features(entity, entity_type, seeing, is_vital(entity))
             observation[f"{prefix}_state"][row] = _state_features(
                 seen(entity), observer, configuration, map_size, at_norm
             )
