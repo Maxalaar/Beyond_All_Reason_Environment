@@ -13,6 +13,7 @@ from beyond_all_reason_environment.reinforcement_learning_environment import (
     ReinforcementLearningEnvironment,
     chassis_feature_names,
     encode_observation,
+    state_feature_names,
     weapon_feature_names,
 )
 from beyond_all_reason_environment.reinforcement_learning_environment_configuration import (
@@ -145,7 +146,7 @@ def commander_arena(commander_death_ends_game: bool) -> ReinforcementLearningEnv
     )
 
 
-def test_version_3_is_version_2_and_whether_a_unit_is_vital():
+def test_version_3_is_version_2_with_is_vital_and_without_the_team_indicator():
     # An allied commander (team 0) and an enemy one (team 2); the observer is a Pawn.
     raw = {
         **RAW,
@@ -161,10 +162,14 @@ def test_version_3_is_version_2_and_whether_a_unit_is_vital():
     chassis = chassis_feature_names(with_rule.observation)
 
     assert chassis == [*chassis_feature_names(version_2.observation), "is_vital"]
+    assert state_feature_names(version_2.observation)[-1] == "allyteam_id_normalized"
+    assert state_feature_names(with_rule.observation) == state_feature_names(version_2.observation)[:-1]
     second = encode_observation(raw, OBSERVER, "armpw", version_2, MAP_SIZE)
     third = encode_observation(raw, OBSERVER, "armpw", with_rule, MAP_SIZE)
     for key, values in second.items():
-        assert np.array_equal(third[key][..., : values.shape[-1]], values), key
+        # The state loses its last column, the chassis gains one: both keep the columns of version 2 in front.
+        width = values.shape[-1] - 1 if key.endswith("_state") else values.shape[-1]
+        assert np.array_equal(third[key][..., :width], values[..., :width]), key
 
     def vital_units(observation, category):
         mask = observation[f"{category}_unit_mask"] == 1

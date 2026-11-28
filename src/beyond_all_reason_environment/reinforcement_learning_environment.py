@@ -23,7 +23,7 @@ Observation of an agent (dictionary of float32 arrays), described here for versi
         self_chassis           chassis features of the agent's own unit (max health, armor type
                                one-hot, normalized speed/range/sight, can_move)
         self_state             dynamic state features (position, current health, velocity, command, target,
-                               allyteam_id_normalized)
+                               allyteam_id_normalized until version 2)
         self_weapons           (maximum_weapons_per_unit, n_weapon) — per-weapon features; padded with zeros
         self_weapon_mask       1 for real slots, 0 for padding; shape (maximum_weapons_per_unit,)
 
@@ -85,11 +85,12 @@ Chassis features (static within an episode for a given unit type on a given map)
 
 State features (dynamic per step):
     x, z, relative_x/z, distance, health_fraction, velocity_x/z,
-    command one-hot (COMMAND_STATES), has_target, target_x/z, allyteam_id_normalized.
+    command one-hot (COMMAND_STATES), has_target, target_x/z, allyteam_id_normalized (versions 1 and 2).
 
-allyteam_id_normalized: relative alliance number / max(n_allyteams - 1, 1).
+allyteam_id_normalized (versions 1 and 2): relative alliance number / max(n_allyteams - 1, 1).
     0.0 for the agent's own alliance (self and allies), >0 for enemies, up to 1.0 for the last enemy alliance.
-    Lets the actor distinguish enemy alliances when there are more than two.
+    Removed in version 3: a number orders the enemy alliances where they have no order, and the lists per alliance
+    tell them apart.
 
 Weapon features per slot: range_x/z, reload_decisions, aoe_fraction, is_paralyzed,
     damage_armor_0 … damage_armor_{NUMBER_OF_ARMOR_TYPES-1} (all in thousands).
@@ -164,6 +165,8 @@ NUMBER_OF_ARMOR_TYPES = 15
 # weapon mount, its onlytargetcategory). An anti-aircraft weapon targets the air only, a torpedo under water.
 DOMAIN_FEATURES = ["is_aircraft", "is_ship", "is_hovercraft", "is_underwater", "is_amphibious"]
 TARGET_FEATURES = ["targets_air", "targets_surface", "targets_underwater"]
+# Versions 1 and 2 only: the entity's alliance as a number (see allyteam_id_normalized above).
+TEAM_INDICATOR_FEATURES = ["allyteam_id_normalized"]
 # Version 3: whether its alliance loses once it has none left (a commander, with
 # scenario.commander_death_ends_game): what the alliance must protect, or destroy at the enemy's.
 VITAL_FEATURES = ["is_vital"]
@@ -196,7 +199,7 @@ def chassis_feature_names(observation: ObservationConfiguration) -> list[str]:
     ]
 
 
-def state_feature_names() -> list[str]:
+def state_feature_names(observation: ObservationConfiguration) -> list[str]:
     """Dynamic state features of any entity, relative to the observing unit."""
     return [
         "x",
@@ -211,7 +214,7 @@ def state_feature_names() -> list[str]:
         "has_target",
         "target_x",
         "target_z",
-        "allyteam_id_normalized",
+        *(TEAM_INDICATOR_FEATURES if observation.version <= 2 else []),
     ]
 
 
@@ -255,6 +258,7 @@ def _state_features(
     observer: dict,
     configuration: ReinforcementLearningEnvironmentConfiguration,
     map_size: tuple[float, float],
+    observation: ObservationConfiguration,
     allyteam_id_normalized: float = 0.0,
 ) -> list[float]:
     size_x, size_z = map_size
@@ -277,7 +281,7 @@ def _state_features(
         float(has_target),
         float(target_x) if target_x is not None else 0.0,
         float(target_z) if target_z is not None else 0.0,
-        allyteam_id_normalized,
+        *([allyteam_id_normalized] if observation.version <= 2 else []),
     ]
 
 
@@ -357,7 +361,7 @@ def encode_observation(
         allyteams = configuration.game.scenario.allyteams
     seeing = observation_configuration or configuration.observation
     n_chassis = len(chassis_feature_names(seeing))
-    n_state = len(state_feature_names())
+    n_state = len(state_feature_names(seeing))
     max_ally = seeing.maximum_ally_units
     max_enemy = seeing.maximum_enemy_units
     max_ally_bld = seeing.maximum_ally_buildings
@@ -450,7 +454,7 @@ def encode_observation(
 
     observer_type = unit_types_data.get(unit_name, {})
     observation["self_chassis"][:] = _chassis_features(observer, observer_type, seeing, is_vital(observer))
-    observation["self_state"][:] = _state_features(observer, observer, configuration, map_size, 0.0)
+    observation["self_state"][:] = _state_features(observer, observer, configuration, map_size, seeing, 0.0)
     observation["self_weapons"], observation["self_weapon_mask"] = _unit_weapons(observer_type, seeing, configuration)
     observation["context"][:] = _context_features(
         raw["episode_frame"],
@@ -482,7 +486,7 @@ def encode_observation(
             at_norm = relative_allyteam(entity) / n_enemy_allyteams
             observation[f"{prefix}_chassis"][row] = _chassis_features(entity, entity_type, seeing, is_vital(entity))
             observation[f"{prefix}_state"][row] = _state_features(
-                seen(entity), observer, configuration, map_size, at_norm
+                seen(entity), observer, configuration, map_size, seeing, at_norm
             )
             observation[mask_key][row] = 1.0
             weapons, weapon_mask = _unit_weapons(entity_type, seeing, configuration)
@@ -513,7 +517,7 @@ def encode_observation(
 def observation_space(observation: ObservationConfiguration, n_allyteams: int) -> spaces.Dict:
     """The observation of an agent seeing ``observation`` in a game of ``n_allyteams`` alliances."""
     n_chassis = len(chassis_feature_names(observation))
-    n_state = len(state_feature_names())
+    n_state = len(state_feature_names(observation))
     max_ally = observation.maximum_ally_units
     max_enemy = observation.maximum_enemy_units
     max_ally_bld = observation.maximum_ally_buildings

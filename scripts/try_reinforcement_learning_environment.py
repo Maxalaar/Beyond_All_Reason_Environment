@@ -83,7 +83,7 @@ def main() -> None:
             keep_run_directory=arguments.keep_run_directory,
         ),
     )
-    state_names = state_feature_names()
+    state_names = state_feature_names(configuration.observation)
     x_idx, z_idx = state_names.index("x"), state_names.index("z")
     random = np.random.default_rng(arguments.seed)
     start = time.monotonic()

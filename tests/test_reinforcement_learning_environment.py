@@ -123,7 +123,7 @@ def test_observation_separates_allies_and_enemies_nearest_first():
         observation=ObservationConfiguration(maximum_ally_units=3, maximum_enemy_units=3)
     )
     chassis_names = chassis_feature_names(configuration.observation)
-    state_names = state_feature_names()
+    state_names = state_feature_names(configuration.observation)
     # unit 1 = observer (team 0, x=0.40)
     # unit 2 = ally (team 0, x=0.41, nearest ally)
     # unit 3 = enemy (team 1, x=0.60, farther enemy)
@@ -305,7 +305,7 @@ def test_the_environment_needs_a_team_of_agents():
 
 def test_every_agent_sees_its_own_alliance_as_zero_and_enemy_orders_hidden():
     configuration = environment_configuration(one_versus_one, [Agent(), Agent()])
-    state_names = state_feature_names()
+    state_names = state_feature_names(configuration.observation)
     raw = raw_observation([unit(1, 0, 0.4, 0.5, command="move"), unit(2, 1, 0.6, 0.5, command="attack")])
     for observer, enemy_command in ((1, "attack"), (2, "move")):
         observation = encode_observation(raw, observer, "armpw", configuration, MAP_SIZE)
@@ -634,7 +634,7 @@ def test_an_environment_goes_on_playing_on_a_fresh_engine():
 @pytest.mark.engine
 def test_attacking_the_nearest_enemy_beats_a_passive_opponent():
     configuration = environment_configuration(replace(five_versus_five, maximum_game_minutes=0.75))
-    state_names = state_feature_names()
+    state_names = state_feature_names(configuration.observation)
     x_idx, z_idx = state_names.index("x"), state_names.index("z")
     with ReinforcementLearningEnvironment(configuration) as environment:
         observations, _ = environment.reset(seed=0)
