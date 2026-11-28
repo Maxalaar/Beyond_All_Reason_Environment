@@ -43,7 +43,7 @@ class ObservationConfiguration:
 
     # Which features (OBSERVATION_VERSIONS). 1: the observation of every policy trained before 2026-11-08. 2: version 1,
     # and what a unit is (aircraft, ship, hovercraft, submarine, amphibious) and what each weapon can hit (air,
-    # surface, under water), from the game's own categories. 3 (2026-11-28, not frozen until a first real training):
+    # surface, under water), from the game's own categories. 3 (2026-11-28, frozen by tests/data/observation_version_3.npz):
     # version 2 and whether a unit is vital (is_vital), without allyteam_id_normalized, the counts of every list, each
     # enemy alliance in its own lists, the keys named actor_* and critic_*, the critic seen from no unit.
     version: int = 1

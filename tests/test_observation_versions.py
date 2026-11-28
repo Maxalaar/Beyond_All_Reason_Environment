@@ -322,3 +322,21 @@ def test_version_3_critic_keeps_the_vital_units_and_draws_the_others_the_same_fo
         for frame in range(0, 20 * 32, 32)
     }
     assert len(states) > 1
+
+
+# The observation of version 3 on RAW_WITH_COMMANDERS in commander_arena(True), made on 2026-11-28. Never to be made
+# again: a difference is a change of version 3, which the policies trained on it would not survive.
+VERSION_3 = Path(__file__).parent / "data" / "observation_version_3.npz"
+
+
+def test_version_3_gives_what_it_always_gave():
+    frozen = np.load(VERSION_3)
+    configuration = commander_arena(commander_death_ends_game=True)
+    observation = encode_observation(RAW_WITH_COMMANDERS, OBSERVER, "armpw", configuration, MAP_SIZE)
+    space = ReinforcementLearningEnvironment(configuration).observation_space("team0_unit_0")
+
+    assert set(observation) == set(frozen.files) - {"terrain_shape"}
+    for key, values in observation.items():
+        assert np.array_equal(values, frozen[key]), key
+        assert space[key].shape == values.shape, key
+    assert space["terrain"].shape == tuple(frozen["terrain_shape"])
