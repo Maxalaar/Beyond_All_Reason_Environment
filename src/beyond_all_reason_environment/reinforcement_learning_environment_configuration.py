@@ -43,9 +43,9 @@ class ObservationConfiguration:
 
     # Which features (OBSERVATION_VERSIONS). 1: the observation of every policy trained before 2026-11-08. 2: version 1,
     # and what a unit is (aircraft, ship, hovercraft, submarine, amphibious) and what each weapon can hit (air,
-    # surface, under water), from the game's own categories. 3 (under construction, 2026-11-28, not frozen until its
-    # plan is done: documentation/todo.md of Beyond_All_Reason_Reinforcement_Learning): version 2, and whether a unit
-    # is vital (is_vital).
+    # surface, under water), from the game's own categories. 3 (2026-11-28, not frozen until a first real training):
+    # version 2 and whether a unit is vital (is_vital), without allyteam_id_normalized, the counts of every list, each
+    # enemy alliance in its own lists, the keys named actor_* and critic_*, the critic seen from no unit.
     version: int = 1
     # Actor observation: units of the agent's alliance (other than its own), and of the enemy alliances: all of them
     # combined in versions 1 and 2, each enemy alliance in its own lists in version 3.
