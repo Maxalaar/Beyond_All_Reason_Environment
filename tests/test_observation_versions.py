@@ -187,3 +187,45 @@ def test_version_3_is_version_2_with_is_vital_and_without_the_team_indicator():
     without_rule = encode_observation(raw, OBSERVER, "armpw", commander_arena(False), MAP_SIZE)
     assert vital_units(without_rule, "ally") == [0, 0, 0, 0]
     assert vital_units(without_rule, "enemy") == [0, 0, 0, 0]
+
+
+def test_version_3_counts_every_list_before_its_truncation():
+    # observation_fixture's game, a commander added on each side (teams 0 and 2), every list cut to one entity.
+    raw = {
+        **RAW,
+        "units": [
+            *RAW["units"],
+            {**RAW["units"][1], "id": 9, "unit": "armcom"},
+            {**RAW["units"][4], "id": 10, "unit": "armcom"},
+        ],
+        "unit_types": {**RAW["unit_types"], "armcom": RAW["unit_types"]["armstump"]},
+    }
+    with_rule = commander_arena(commander_death_ends_game=True)
+    cut = replace(
+        with_rule,
+        observation=replace(
+            with_rule.observation,
+            maximum_ally_units=1,
+            maximum_enemy_units=1,
+            maximum_units_per_enemy_allyteam=1,
+        ),
+    )
+    observation = encode_observation(raw, OBSERVER, "armpw", cut, MAP_SIZE)
+
+    def counts(group):
+        return np.expm1(observation[f"{group}_counts"]).round().astype(int).tolist()
+
+    # (units, buildings, vital units). The observer (unit 1, a Pawn of team 0) is not among its allies.
+    assert counts("ally") == [4, 0, 1]  # units 2, 3, 4 and the commander 9
+    assert counts("enemy") == [4, 1, 1]  # units 5, 6, 8, the commander 10, the building 7
+    assert counts("allyteam0") == [5, 0, 1]  # the observer and its allies
+    assert counts("allyteam1") == [3, 1, 1]  # team 2: units 5, 6, commander 10, building 7
+    assert counts("allyteam2") == [1, 0, 0]  # team 3: unit 8
+    assert observation["ally_unit_mask"].sum() == 1  # the lists themselves are cut
+    space = ReinforcementLearningEnvironment(cut).observation_space("team0_unit_0")
+    assert set(space) == {*observation, "terrain"}  # the environment adds the terrain
+    assert all(space[key].shape == values.shape for key, values in observation.items())
+
+    # Versions 1 and 2 have no counts.
+    version_2 = replace(cut, observation=replace(cut.observation, version=2))
+    assert not any(key.endswith("_counts") for key in encode_observation(raw, OBSERVER, "armpw", version_2, MAP_SIZE))

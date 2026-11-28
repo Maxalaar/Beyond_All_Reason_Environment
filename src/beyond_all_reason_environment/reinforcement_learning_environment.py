@@ -165,6 +165,24 @@ NUMBER_OF_ARMOR_TYPES = 15
 # weapon mount, its onlytargetcategory). An anti-aircraft weapon targets the air only, a torpedo under water.
 DOMAIN_FEATURES = ["is_aircraft", "is_ship", "is_hovercraft", "is_underwater", "is_amphibious"]
 TARGET_FEATURES = ["targets_air", "targets_surface", "targets_underwater"]
+# Version 3: per entity list, its true size, taken before the list is truncated (the mask's sum gives the truncated
+# one), as log(1 + n): the attention over a list is a weighted mean, the same for 1 or 100 identical entities.
+# A key <group>_counts per group of lists: ally and enemy (actor), allyteam<t> (critic).
+COUNT_FEATURES = ["number_of_units", "number_of_buildings", "number_of_vital_units"]
+
+
+def count_groups(n_allyteams: int) -> list[str]:
+    """The groups of lists that have a <group>_counts key in version 3."""
+    return ["ally", "enemy", *(f"allyteam{t}" for t in range(n_allyteams))]
+
+
+def _counts(entities: list[dict], is_mobile, is_vital) -> list[float]:
+    """COUNT_FEATURES of ``entities``: units (mobile), buildings, vital ones."""
+    units = sum(1 for entity in entities if is_mobile(entity))
+    vital = sum(1 for entity in entities if is_vital(entity))
+    return [float(np.log1p(number)) for number in (units, len(entities) - units, vital)]
+
+
 # Versions 1 and 2 only: the entity's alliance as a number (see allyteam_id_normalized above).
 TEAM_INDICATOR_FEATURES = ["allyteam_id_normalized"]
 # Version 3: whether its alliance loses once it has none left (a commander, with
@@ -433,6 +451,11 @@ def encode_observation(
         },
     }
 
+    if seeing.version >= 3:
+        observation.update(
+            {f"{group}_counts": np.zeros(len(COUNT_FEATURES), dtype=np.float32) for group in count_groups(n_allyteams)}
+        )
+
     units = {u["id"]: u for u in raw["units"]}
     unit_types_data: dict = raw.get("unit_types") or {}
     observer = units.get(unit_id)
@@ -510,6 +533,17 @@ def encode_observation(
         enemy_t_blds = sorted([u for u in enemy_t_all if not is_mobile(u)], key=dist_sq)
         fill_rows(enemy_t_units, f"allyteam{t}_units", f"allyteam{t}_unit_mask", max_units_per_enemy_at)
         fill_rows(enemy_t_blds, f"allyteam{t}_buildings", f"allyteam{t}_building_mask", max_bld_per_enemy_at)
+
+    # ── Counts (version 3): each group's lists before truncation ──────────────────────────────────
+    if seeing.version >= 3:
+        members = {
+            "ally": all_allies,  # as its lists: without the unit itself
+            "enemy": all_enemies,
+            "allyteam0": [observer, *all_allies],  # as its lists: the unit itself in row 0
+            **{f"allyteam{t}": [u for u in all_enemies if relative_allyteam(u) == t] for t in range(1, n_allyteams)},
+        }
+        for group, entities in members.items():
+            observation[f"{group}_counts"][:] = _counts(entities, is_mobile, is_vital)
 
     return observation
 
@@ -609,6 +643,14 @@ def observation_space(observation: ObservationConfiguration, n_allyteams: int) -
             "command_mask": spaces.Box(0, 1, (len(COMMANDS),), np.float32),
             "terrain": spaces.Box(-np.inf, np.inf, (terrain_h, terrain_w, 4), np.float32),
             **critic_spaces,
+            **(
+                {
+                    f"{group}_counts": spaces.Box(0, np.inf, (len(COUNT_FEATURES),), np.float32)
+                    for group in count_groups(n_allyteams)
+                }
+                if observation.version >= 3
+                else {}
+            ),
         }
     )
 
