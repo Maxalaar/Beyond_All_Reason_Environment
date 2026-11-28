@@ -14,6 +14,8 @@ Observation of an agent (dictionary of float32 arrays), described here for versi
 (ObservationConfiguration.version) chooses the features; a version never changes once a policy was trained on it
 (tests/test_observation_versions.py). Each team of agents sees with its own ObservationConfiguration
 (Agent(observation=...), else the environment's): a policy plays with the observation it was trained on.
+Version 3 (under construction) renames the keys, actor_* and critic_* (context, command_mask and terrain shared),
+gives each enemy alliance its own lists and adds the counts: see _groups and _shapes.
     Hierarchical structure: three levels of attention.
     Level 1 — per entity: chassis (static) + state (dynamic) + weapons → entity token.
     Level 2 — per category: entity tokens → category token (5 categories).
@@ -165,22 +167,16 @@ NUMBER_OF_ARMOR_TYPES = 15
 # weapon mount, its onlytargetcategory). An anti-aircraft weapon targets the air only, a torpedo under water.
 DOMAIN_FEATURES = ["is_aircraft", "is_ship", "is_hovercraft", "is_underwater", "is_amphibious"]
 TARGET_FEATURES = ["targets_air", "targets_surface", "targets_underwater"]
-# Version 3: per entity list, its true size, taken before the list is truncated (the mask's sum gives the truncated
-# one), as log(1 + n): the attention over a list is a weighted mean, the same for 1 or 100 identical entities.
-# A key <group>_counts per group of lists: ally and enemy (actor), allyteam<t> (critic).
+# Version 3: per group of lists (an alliance, seen by the actor or by the critic), its true size, taken before the
+# lists are truncated (the mask's sum gives the truncated one), as log(1 + n): the attention over a list is a weighted
+# mean, the same for 1 or 100 identical entities. Key <group>_counts.
 COUNT_FEATURES = ["number_of_units", "number_of_buildings", "number_of_vital_units"]
 
 
-def count_groups(n_allyteams: int) -> list[str]:
-    """The groups of lists that have a <group>_counts key in version 3."""
-    return ["ally", "enemy", *(f"allyteam{t}" for t in range(n_allyteams))]
-
-
-def _counts(entities: list[dict], is_mobile, is_vital) -> list[float]:
-    """COUNT_FEATURES of ``entities``: units (mobile), buildings, vital ones."""
-    units = sum(1 for entity in entities if is_mobile(entity))
-    vital = sum(1 for entity in entities if is_vital(entity))
-    return [float(np.log1p(number)) for number in (units, len(entities) - units, vital)]
+def _counts(units: list[dict], buildings: list[dict], is_vital) -> list[float]:
+    """COUNT_FEATURES of a group: its units, its buildings, the vital ones among both."""
+    vital = sum(1 for entity in (*units, *buildings) if is_vital(entity))
+    return [float(np.log1p(number)) for number in (len(units), len(buildings), vital)]
 
 
 # Versions 1 and 2 only: the entity's alliance as a number (see allyteam_id_normalized above).
@@ -360,6 +356,90 @@ def _hidden_orders(unit: dict) -> dict:
     return {**unit, "command": "none", "target_x": None, "target_z": None}
 
 
+def _self_prefix(observation: ObservationConfiguration) -> str:
+    return "self" if observation.version <= 2 else "actor_self"
+
+
+def _groups(observation: ObservationConfiguration, n_allyteams: int) -> dict[str, tuple[int, int]]:
+    """Every group of entity lists: its name, and the rows of its unit list and of its building list.
+
+    A group holds two lists, <group>_units and <group>_buildings, each with its _chassis, _state, _weapons,
+    _weapon_mask and a mask <group>_unit_mask or <group>_building_mask (1 per filled row).
+
+    Versions 1 and 2: the actor's ally and enemy (every enemy alliance in one list), the critic's allyteam0 (the
+    unit itself in row 0, then its allies) and allyteam1 .. allyteam<N-1> (one per enemy alliance).
+    Version 3: actor_ally_alliance, actor_enemy_alliance_1 .. _M, critic_ally_alliance (the unit itself in row 0),
+    critic_enemy_alliance_1 .. _M, with M = maximum_enemy_alliances slots (those of no alliance stay empty). Each
+    actor enemy alliance has its own lists, of maximum_enemy_units and maximum_enemy_buildings rows.
+    """
+    ally = (observation.maximum_ally_units, observation.maximum_ally_buildings)
+    critic_ally = (1 + observation.maximum_ally_units, observation.maximum_ally_buildings)
+    enemy = (observation.maximum_enemy_units, observation.maximum_enemy_buildings)
+    critic_enemy = (observation.maximum_units_per_enemy_allyteam, observation.maximum_buildings_per_enemy_allyteam)
+    if observation.version <= 2:
+        return {
+            "ally": ally,
+            "enemy": enemy,
+            "allyteam0": critic_ally,
+            **{f"allyteam{t}": critic_enemy for t in range(1, n_allyteams)},
+        }
+    slots = range(1, observation.maximum_enemy_alliances + 1)
+    return {
+        "actor_ally_alliance": ally,
+        **{f"actor_enemy_alliance_{m}": enemy for m in slots},
+        "critic_ally_alliance": critic_ally,
+        **{f"critic_enemy_alliance_{m}": critic_enemy for m in slots},
+    }
+
+
+def _mask_key(group: str, kind: str) -> str:
+    """The mask of a group's unit or building list: <group>_unit_mask, <group>_building_mask."""
+    return f"{group}_{kind[:-1]}_mask"
+
+
+def _entity_list_shapes(rows: int, n_chassis: int, n_state: int, max_weapons: int, n_weapon: int) -> dict:
+    """Shapes of one entity list's arrays, by suffix (the mask apart)."""
+    return {
+        "chassis": (rows, n_chassis),
+        "state": (rows, n_state),
+        "weapons": (rows, max_weapons, n_weapon),
+        "weapon_mask": (rows, max_weapons),
+    }
+
+
+def _shapes(observation: ObservationConfiguration, n_allyteams: int) -> dict[str, tuple[int, ...]]:
+    """Every key of the observation (the terrain apart, added by the environment) and its shape, in order."""
+    n_chassis = len(chassis_feature_names(observation))
+    n_state = len(state_feature_names(observation))
+    max_weapons = observation.maximum_weapons_per_unit
+    n_weapon = len(weapon_feature_names(observation))
+    self_prefix = _self_prefix(observation)
+    shapes: dict[str, tuple[int, ...]] = {
+        f"{self_prefix}_chassis": (n_chassis,),
+        f"{self_prefix}_state": (n_state,),
+        f"{self_prefix}_weapons": (max_weapons, n_weapon),
+        f"{self_prefix}_weapon_mask": (max_weapons,),
+    }
+    groups = _groups(observation, n_allyteams)
+
+    def add_lists(names: list[str]) -> None:
+        for group in names:
+            for kind, rows in zip(("units", "buildings"), groups[group], strict=True):
+                for suffix, shape in _entity_list_shapes(rows, n_chassis, n_state, max_weapons, n_weapon).items():
+                    shapes[f"{group}_{kind}_{suffix}"] = shape
+                    if suffix == "state":  # the mask after the state, as the keys always were
+                        shapes[_mask_key(group, kind)] = (rows,)
+
+    actor = [group for group in groups if not group.startswith(("allyteam", "critic_"))]
+    add_lists(actor)
+    shapes["context"] = (len(CONTEXT_FEATURES),)
+    shapes["command_mask"] = (len(COMMANDS),)
+    add_lists([group for group in groups if group not in actor])
+    if observation.version >= 3:
+        shapes.update({f"{group}_counts": (len(COUNT_FEATURES),) for group in groups})
+    return shapes
+
+
 def encode_observation(
     raw: dict,
     unit_id: int,
@@ -373,88 +453,21 @@ def encode_observation(
 
     ``allyteams`` gives the alliance of each team (default: the scenario's). Allies are the units of the agent's
     alliance, enemies those of the other alliances, whose current orders are hidden. ``observation_configuration``:
-    what the agent sees (default: the environment's, configuration.observation).
+    what the agent sees (default: the environment's, configuration.observation). The keys: _groups.
     """
     if allyteams is None:
         allyteams = configuration.game.scenario.allyteams
     seeing = observation_configuration or configuration.observation
-    n_chassis = len(chassis_feature_names(seeing))
-    n_state = len(state_feature_names(seeing))
-    max_ally = seeing.maximum_ally_units
-    max_enemy = seeing.maximum_enemy_units
-    max_ally_bld = seeing.maximum_ally_buildings
-    max_enemy_bld = seeing.maximum_enemy_buildings
-    max_weapons = seeing.maximum_weapons_per_unit
-    n_weapon = len(weapon_feature_names(seeing))
     n_allyteams = len(set(allyteams))
     n_enemy_allyteams = max(n_allyteams - 1, 1)
-    max_units_per_enemy_at = seeing.maximum_units_per_enemy_allyteam
-    max_bld_per_enemy_at = seeing.maximum_buildings_per_enemy_allyteam
-    max_at0_units = 1 + max_ally  # self prepended before ally units
-
-    observation: dict[str, np.ndarray] = {
-        "self_chassis": np.zeros(n_chassis, dtype=np.float32),
-        "self_state": np.zeros(n_state, dtype=np.float32),
-        "self_weapons": np.zeros((max_weapons, n_weapon), dtype=np.float32),
-        "self_weapon_mask": np.zeros(max_weapons, dtype=np.float32),
-        "ally_units_chassis": np.zeros((max_ally, n_chassis), dtype=np.float32),
-        "ally_units_state": np.zeros((max_ally, n_state), dtype=np.float32),
-        "ally_unit_mask": np.zeros(max_ally, dtype=np.float32),
-        "ally_units_weapons": np.zeros((max_ally, max_weapons, n_weapon), dtype=np.float32),
-        "ally_units_weapon_mask": np.zeros((max_ally, max_weapons), dtype=np.float32),
-        "ally_buildings_chassis": np.zeros((max_ally_bld, n_chassis), dtype=np.float32),
-        "ally_buildings_state": np.zeros((max_ally_bld, n_state), dtype=np.float32),
-        "ally_building_mask": np.zeros(max_ally_bld, dtype=np.float32),
-        "ally_buildings_weapons": np.zeros((max_ally_bld, max_weapons, n_weapon), dtype=np.float32),
-        "ally_buildings_weapon_mask": np.zeros((max_ally_bld, max_weapons), dtype=np.float32),
-        "enemy_units_chassis": np.zeros((max_enemy, n_chassis), dtype=np.float32),
-        "enemy_units_state": np.zeros((max_enemy, n_state), dtype=np.float32),
-        "enemy_unit_mask": np.zeros(max_enemy, dtype=np.float32),
-        "enemy_units_weapons": np.zeros((max_enemy, max_weapons, n_weapon), dtype=np.float32),
-        "enemy_units_weapon_mask": np.zeros((max_enemy, max_weapons), dtype=np.float32),
-        "enemy_buildings_chassis": np.zeros((max_enemy_bld, n_chassis), dtype=np.float32),
-        "enemy_buildings_state": np.zeros((max_enemy_bld, n_state), dtype=np.float32),
-        "enemy_building_mask": np.zeros(max_enemy_bld, dtype=np.float32),
-        "enemy_buildings_weapons": np.zeros((max_enemy_bld, max_weapons, n_weapon), dtype=np.float32),
-        "enemy_buildings_weapon_mask": np.zeros((max_enemy_bld, max_weapons), dtype=np.float32),
-        "context": np.zeros(len(CONTEXT_FEATURES), dtype=np.float32),
-        "command_mask": np.array(
-            [float(command in configuration.action.allowed_commands(unit_name)) for command in COMMANDS],
-            dtype=np.float32,
-        ),
-        # Critic keys — allyteam 0 (the agent's own alliance): self (row 0) prepended before ally units (rows 1..)
-        "allyteam0_units_chassis": np.zeros((max_at0_units, n_chassis), dtype=np.float32),
-        "allyteam0_units_state": np.zeros((max_at0_units, n_state), dtype=np.float32),
-        "allyteam0_unit_mask": np.zeros(max_at0_units, dtype=np.float32),
-        "allyteam0_units_weapons": np.zeros((max_at0_units, max_weapons, n_weapon), dtype=np.float32),
-        "allyteam0_units_weapon_mask": np.zeros((max_at0_units, max_weapons), dtype=np.float32),
-        "allyteam0_buildings_chassis": np.zeros((max_ally_bld, n_chassis), dtype=np.float32),
-        "allyteam0_buildings_state": np.zeros((max_ally_bld, n_state), dtype=np.float32),
-        "allyteam0_building_mask": np.zeros(max_ally_bld, dtype=np.float32),
-        "allyteam0_buildings_weapons": np.zeros((max_ally_bld, max_weapons, n_weapon), dtype=np.float32),
-        "allyteam0_buildings_weapon_mask": np.zeros((max_ally_bld, max_weapons), dtype=np.float32),
-        **{
-            key: np.zeros(shape, dtype=np.float32)
-            for t in range(1, n_allyteams)
-            for key, shape in [
-                (f"allyteam{t}_units_chassis", (max_units_per_enemy_at, n_chassis)),
-                (f"allyteam{t}_units_state", (max_units_per_enemy_at, n_state)),
-                (f"allyteam{t}_unit_mask", (max_units_per_enemy_at,)),
-                (f"allyteam{t}_units_weapons", (max_units_per_enemy_at, max_weapons, n_weapon)),
-                (f"allyteam{t}_units_weapon_mask", (max_units_per_enemy_at, max_weapons)),
-                (f"allyteam{t}_buildings_chassis", (max_bld_per_enemy_at, n_chassis)),
-                (f"allyteam{t}_buildings_state", (max_bld_per_enemy_at, n_state)),
-                (f"allyteam{t}_building_mask", (max_bld_per_enemy_at,)),
-                (f"allyteam{t}_buildings_weapons", (max_bld_per_enemy_at, max_weapons, n_weapon)),
-                (f"allyteam{t}_buildings_weapon_mask", (max_bld_per_enemy_at, max_weapons)),
-            ]
-        },
-    }
-
-    if seeing.version >= 3:
-        observation.update(
-            {f"{group}_counts": np.zeros(len(COUNT_FEATURES), dtype=np.float32) for group in count_groups(n_allyteams)}
+    if seeing.version >= 3 and n_allyteams - 1 > seeing.maximum_enemy_alliances:
+        raise ValueError(
+            f"{n_allyteams - 1} enemy alliances, more than maximum_enemy_alliances ({seeing.maximum_enemy_alliances})"
         )
+    observation = {key: np.zeros(shape, dtype=np.float32) for key, shape in _shapes(seeing, n_allyteams).items()}
+    observation["command_mask"][:] = [
+        float(command in configuration.action.allowed_commands(unit_name)) for command in COMMANDS
+    ]
 
     units = {u["id"]: u for u in raw["units"]}
     unit_types_data: dict = raw.get("unit_types") or {}
@@ -475,10 +488,13 @@ def encode_observation(
     def seen(u: dict) -> dict:
         return u if relative_allyteam(u) == 0 else _hidden_orders(u)
 
+    self_prefix = _self_prefix(seeing)
     observer_type = unit_types_data.get(unit_name, {})
-    observation["self_chassis"][:] = _chassis_features(observer, observer_type, seeing, is_vital(observer))
-    observation["self_state"][:] = _state_features(observer, observer, configuration, map_size, seeing, 0.0)
-    observation["self_weapons"], observation["self_weapon_mask"] = _unit_weapons(observer_type, seeing, configuration)
+    observation[f"{self_prefix}_chassis"][:] = _chassis_features(observer, observer_type, seeing, is_vital(observer))
+    observation[f"{self_prefix}_state"][:] = _state_features(observer, observer, configuration, map_size, seeing, 0.0)
+    observation[f"{self_prefix}_weapons"], observation[f"{self_prefix}_weapon_mask"] = _unit_weapons(
+        observer_type, seeing, configuration
+    )
     observation["context"][:] = _context_features(
         raw["episode_frame"],
         raw.get("frames_since_previous_decision", 0),
@@ -494,163 +510,72 @@ def encode_observation(
     def is_mobile(u: dict) -> bool:
         return bool(unit_types_data.get(u["unit"], {}).get("can_move", 1))
 
-    # ── Actor categories ──────────────────────────────────────────────────────────────────────────
-    all_allies = [u for u in raw["units"] if u["id"] != unit_id and relative_allyteam(u) == 0]
-    all_enemies = [u for u in raw["units"] if relative_allyteam(u) != 0]
-    ally_units = sorted([u for u in all_allies if is_mobile(u)], key=dist_sq)
-    ally_buildings = sorted([u for u in all_allies if not is_mobile(u)], key=dist_sq)
-    enemy_units = sorted([u for u in all_enemies if is_mobile(u)], key=dist_sq)
-    enemy_buildings = sorted([u for u in all_enemies if not is_mobile(u)], key=dist_sq)
+    def units_and_buildings(entities: list[dict]) -> tuple[list[dict], list[dict]]:
+        """Its units and its buildings, each nearest first."""
+        return (
+            sorted([u for u in entities if is_mobile(u)], key=dist_sq),
+            sorted([u for u in entities if not is_mobile(u)], key=dist_sq),
+        )
 
-    def fill_rows(entities: list[dict], prefix: str, mask_key: str, max_rows: int, row_offset: int = 0) -> None:
-        """Rows ``row_offset``.. of the ``prefix``_chassis/_state/_weapons/_weapon_mask arrays and of mask_key."""
-        for row, entity in enumerate(entities[:max_rows], start=row_offset):
-            entity_type = unit_types_data.get(entity["unit"], {})
-            at_norm = relative_allyteam(entity) / n_enemy_allyteams
-            observation[f"{prefix}_chassis"][row] = _chassis_features(entity, entity_type, seeing, is_vital(entity))
-            observation[f"{prefix}_state"][row] = _state_features(
-                seen(entity), observer, configuration, map_size, seeing, at_norm
-            )
-            observation[mask_key][row] = 1.0
-            weapons, weapon_mask = _unit_weapons(entity_type, seeing, configuration)
-            observation[f"{prefix}_weapons"][row] = weapons
-            observation[f"{prefix}_weapon_mask"][row] = weapon_mask
-
-    fill_rows(ally_units, "ally_units", "ally_unit_mask", max_ally)
-    fill_rows(ally_buildings, "ally_buildings", "ally_building_mask", max_ally_bld)
-    fill_rows(enemy_units, "enemy_units", "enemy_unit_mask", max_enemy)
-    fill_rows(enemy_buildings, "enemy_buildings", "enemy_building_mask", max_enemy_bld)
-
-    # ── Critic keys: allyteam 0 (self prepended at row 0, ally units at rows 1..) ─────────────────
-    fill_rows([observer], "allyteam0_units", "allyteam0_unit_mask", 1)
-    fill_rows(ally_units, "allyteam0_units", "allyteam0_unit_mask", max_ally, row_offset=1)
-    fill_rows(ally_buildings, "allyteam0_buildings", "allyteam0_building_mask", max_ally_bld)
-
-    # ── Critic keys: enemy alliances 1..N-1, one group of arrays per alliance ─────────────────────
-    for t in range(1, n_allyteams):
-        enemy_t_all = [u for u in all_enemies if relative_allyteam(u) == t]
-        enemy_t_units = sorted([u for u in enemy_t_all if is_mobile(u)], key=dist_sq)
-        enemy_t_blds = sorted([u for u in enemy_t_all if not is_mobile(u)], key=dist_sq)
-        fill_rows(enemy_t_units, f"allyteam{t}_units", f"allyteam{t}_unit_mask", max_units_per_enemy_at)
-        fill_rows(enemy_t_blds, f"allyteam{t}_buildings", f"allyteam{t}_building_mask", max_bld_per_enemy_at)
-
-    # ── Counts (version 3): each group's lists before truncation ──────────────────────────────────
-    if seeing.version >= 3:
+    allies = units_and_buildings([u for u in raw["units"] if u["id"] != unit_id and relative_allyteam(u) == 0])
+    enemies = [u for u in raw["units"] if relative_allyteam(u) != 0]
+    enemy_alliances = {
+        t: units_and_buildings([u for u in enemies if relative_allyteam(u) == t]) for t in range(1, n_allyteams)
+    }
+    critic_ally = ([observer, *allies[0]], allies[1])  # the unit itself in row 0
+    # The entities of each group, before truncation: (units, buildings).
+    if seeing.version <= 2:
         members = {
-            "ally": all_allies,  # as its lists: without the unit itself
-            "enemy": all_enemies,
-            "allyteam0": [observer, *all_allies],  # as its lists: the unit itself in row 0
-            **{f"allyteam{t}": [u for u in all_enemies if relative_allyteam(u) == t] for t in range(1, n_allyteams)},
+            "ally": allies,
+            "enemy": units_and_buildings(enemies),
+            "allyteam0": critic_ally,
+            **{f"allyteam{t}": enemy_alliances[t] for t in range(1, n_allyteams)},
         }
-        for group, entities in members.items():
-            observation[f"{group}_counts"][:] = _counts(entities, is_mobile, is_vital)
+    else:
+        members = {
+            "actor_ally_alliance": allies,
+            **{f"actor_enemy_alliance_{t}": enemy_alliances[t] for t in range(1, n_allyteams)},
+            "critic_ally_alliance": critic_ally,
+            **{f"critic_enemy_alliance_{t}": enemy_alliances[t] for t in range(1, n_allyteams)},
+        }
+
+    for group, (rows_of_units, rows_of_buildings) in _groups(seeing, n_allyteams).items():
+        if group not in members:  # an enemy alliance slot of no alliance: empty
+            continue
+        for kind, entities, rows in zip(("units", "buildings"), members[group], (rows_of_units, rows_of_buildings)):
+            prefix = f"{group}_{kind}"
+            for row, entity in enumerate(entities[:rows]):
+                entity_type = unit_types_data.get(entity["unit"], {})
+                at_norm = relative_allyteam(entity) / n_enemy_allyteams
+                observation[f"{prefix}_chassis"][row] = _chassis_features(entity, entity_type, seeing, is_vital(entity))
+                observation[f"{prefix}_state"][row] = _state_features(
+                    seen(entity), observer, configuration, map_size, seeing, at_norm
+                )
+                observation[_mask_key(group, kind)][row] = 1.0
+                observation[f"{prefix}_weapons"][row], observation[f"{prefix}_weapon_mask"][row] = _unit_weapons(
+                    entity_type, seeing, configuration
+                )
+        if seeing.version >= 3:
+            observation[f"{group}_counts"][:] = _counts(*members[group], is_vital)
 
     return observation
 
 
 def observation_space(observation: ObservationConfiguration, n_allyteams: int) -> spaces.Dict:
     """The observation of an agent seeing ``observation`` in a game of ``n_allyteams`` alliances."""
-    n_chassis = len(chassis_feature_names(observation))
-    n_state = len(state_feature_names(observation))
-    max_ally = observation.maximum_ally_units
-    max_enemy = observation.maximum_enemy_units
-    max_ally_bld = observation.maximum_ally_buildings
-    max_enemy_bld = observation.maximum_enemy_buildings
-    max_weapons = observation.maximum_weapons_per_unit
-    n_weapon = len(weapon_feature_names(observation))
     terrain_w, terrain_h = observation.terrain_resolution
-    max_at0_units = 1 + max_ally
-    max_units_per_enemy_at = observation.maximum_units_per_enemy_allyteam
-    max_bld_per_enemy_at = observation.maximum_buildings_per_enemy_allyteam
 
-    critic_spaces: dict = {
-        "allyteam0_units_chassis": spaces.Box(-np.inf, np.inf, (max_at0_units, n_chassis), np.float32),
-        "allyteam0_units_state": spaces.Box(-np.inf, np.inf, (max_at0_units, n_state), np.float32),
-        "allyteam0_unit_mask": spaces.Box(0, 1, (max_at0_units,), np.float32),
-        "allyteam0_units_weapons": spaces.Box(-np.inf, np.inf, (max_at0_units, max_weapons, n_weapon), np.float32),
-        "allyteam0_units_weapon_mask": spaces.Box(0, 1, (max_at0_units, max_weapons), np.float32),
-        "allyteam0_buildings_chassis": spaces.Box(-np.inf, np.inf, (max_ally_bld, n_chassis), np.float32),
-        "allyteam0_buildings_state": spaces.Box(-np.inf, np.inf, (max_ally_bld, n_state), np.float32),
-        "allyteam0_building_mask": spaces.Box(0, 1, (max_ally_bld,), np.float32),
-        "allyteam0_buildings_weapons": spaces.Box(
-            -np.inf, np.inf, (max_ally_bld, max_weapons, n_weapon), np.float32
-        ),
-        "allyteam0_buildings_weapon_mask": spaces.Box(0, 1, (max_ally_bld, max_weapons), np.float32),
-    }
-    for t in range(1, n_allyteams):
-        critic_spaces.update(
-            {
-                f"allyteam{t}_units_chassis": spaces.Box(
-                    -np.inf, np.inf, (max_units_per_enemy_at, n_chassis), np.float32
-                ),
-                f"allyteam{t}_units_state": spaces.Box(
-                    -np.inf, np.inf, (max_units_per_enemy_at, n_state), np.float32
-                ),
-                f"allyteam{t}_unit_mask": spaces.Box(0, 1, (max_units_per_enemy_at,), np.float32),
-                f"allyteam{t}_units_weapons": spaces.Box(
-                    -np.inf, np.inf, (max_units_per_enemy_at, max_weapons, n_weapon), np.float32
-                ),
-                f"allyteam{t}_units_weapon_mask": spaces.Box(
-                    0, 1, (max_units_per_enemy_at, max_weapons), np.float32
-                ),
-                f"allyteam{t}_buildings_chassis": spaces.Box(
-                    -np.inf, np.inf, (max_bld_per_enemy_at, n_chassis), np.float32
-                ),
-                f"allyteam{t}_buildings_state": spaces.Box(
-                    -np.inf, np.inf, (max_bld_per_enemy_at, n_state), np.float32
-                ),
-                f"allyteam{t}_building_mask": spaces.Box(0, 1, (max_bld_per_enemy_at,), np.float32),
-                f"allyteam{t}_buildings_weapons": spaces.Box(
-                    -np.inf, np.inf, (max_bld_per_enemy_at, max_weapons, n_weapon), np.float32
-                ),
-                f"allyteam{t}_buildings_weapon_mask": spaces.Box(
-                    0, 1, (max_bld_per_enemy_at, max_weapons), np.float32
-                ),
-            }
-        )
+    def box(key: str, shape: tuple[int, ...]) -> spaces.Box:
+        if key.endswith("mask"):
+            return spaces.Box(0, 1, shape, np.float32)
+        if key.endswith("_counts"):
+            return spaces.Box(0, np.inf, shape, np.float32)
+        return spaces.Box(-np.inf, np.inf, shape, np.float32)
 
     return spaces.Dict(
         {
-            "self_chassis": spaces.Box(-np.inf, np.inf, (n_chassis,), np.float32),
-            "self_state": spaces.Box(-np.inf, np.inf, (n_state,), np.float32),
-            "self_weapons": spaces.Box(-np.inf, np.inf, (max_weapons, n_weapon), np.float32),
-            "self_weapon_mask": spaces.Box(0, 1, (max_weapons,), np.float32),
-            "ally_units_chassis": spaces.Box(-np.inf, np.inf, (max_ally, n_chassis), np.float32),
-            "ally_units_state": spaces.Box(-np.inf, np.inf, (max_ally, n_state), np.float32),
-            "ally_unit_mask": spaces.Box(0, 1, (max_ally,), np.float32),
-            "ally_units_weapons": spaces.Box(-np.inf, np.inf, (max_ally, max_weapons, n_weapon), np.float32),
-            "ally_units_weapon_mask": spaces.Box(0, 1, (max_ally, max_weapons), np.float32),
-            "ally_buildings_chassis": spaces.Box(-np.inf, np.inf, (max_ally_bld, n_chassis), np.float32),
-            "ally_buildings_state": spaces.Box(-np.inf, np.inf, (max_ally_bld, n_state), np.float32),
-            "ally_building_mask": spaces.Box(0, 1, (max_ally_bld,), np.float32),
-            "ally_buildings_weapons": spaces.Box(
-                -np.inf, np.inf, (max_ally_bld, max_weapons, n_weapon), np.float32
-            ),
-            "ally_buildings_weapon_mask": spaces.Box(0, 1, (max_ally_bld, max_weapons), np.float32),
-            "enemy_units_chassis": spaces.Box(-np.inf, np.inf, (max_enemy, n_chassis), np.float32),
-            "enemy_units_state": spaces.Box(-np.inf, np.inf, (max_enemy, n_state), np.float32),
-            "enemy_unit_mask": spaces.Box(0, 1, (max_enemy,), np.float32),
-            "enemy_units_weapons": spaces.Box(-np.inf, np.inf, (max_enemy, max_weapons, n_weapon), np.float32),
-            "enemy_units_weapon_mask": spaces.Box(0, 1, (max_enemy, max_weapons), np.float32),
-            "enemy_buildings_chassis": spaces.Box(-np.inf, np.inf, (max_enemy_bld, n_chassis), np.float32),
-            "enemy_buildings_state": spaces.Box(-np.inf, np.inf, (max_enemy_bld, n_state), np.float32),
-            "enemy_building_mask": spaces.Box(0, 1, (max_enemy_bld,), np.float32),
-            "enemy_buildings_weapons": spaces.Box(
-                -np.inf, np.inf, (max_enemy_bld, max_weapons, n_weapon), np.float32
-            ),
-            "enemy_buildings_weapon_mask": spaces.Box(0, 1, (max_enemy_bld, max_weapons), np.float32),
-            "context": spaces.Box(-np.inf, np.inf, (len(CONTEXT_FEATURES),), np.float32),
-            "command_mask": spaces.Box(0, 1, (len(COMMANDS),), np.float32),
+            **{key: box(key, shape) for key, shape in _shapes(observation, n_allyteams).items()},
             "terrain": spaces.Box(-np.inf, np.inf, (terrain_h, terrain_w, 4), np.float32),
-            **critic_spaces,
-            **(
-                {
-                    f"{group}_counts": spaces.Box(0, np.inf, (len(COUNT_FEATURES),), np.float32)
-                    for group in count_groups(n_allyteams)
-                }
-                if observation.version >= 3
-                else {}
-            ),
         }
     )
 

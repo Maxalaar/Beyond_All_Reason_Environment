@@ -47,7 +47,8 @@ class ObservationConfiguration:
     # plan is done: documentation/todo.md of Beyond_All_Reason_Reinforcement_Learning): version 2, and whether a unit
     # is vital (is_vital).
     version: int = 1
-    # Actor observation: units of the agent's alliance (other than its own), and of all enemy alliances combined.
+    # Actor observation: units of the agent's alliance (other than its own), and of the enemy alliances: all of them
+    # combined in versions 1 and 2, each enemy alliance in its own lists in version 3.
     maximum_ally_units: int | None = None
     maximum_enemy_units: int | None = None
     maximum_ally_buildings: int = 0
@@ -57,6 +58,9 @@ class ObservationConfiguration:
     # Critic observation: budgets per enemy alliance (distinct from the combined actor budgets above).
     maximum_units_per_enemy_allyteam: int | None = None
     maximum_buildings_per_enemy_allyteam: int = 0
+    # Version 3: slots for enemy alliances, in the actor's and the critic's observations (those of no alliance stay
+    # empty, so that one network plays games of different numbers of alliances). None: the game's.
+    maximum_enemy_alliances: int | None = None
     # Terrain observation: the map resampled to this fixed (width, height) grid.
     # Channels: normalised height, slope in [0,1), water mask, and the visibility of the agent's alliance (1 where
     # one of its units sees: within sight range, without terrain occlusion). The first three are constant within an
@@ -78,11 +82,21 @@ class ObservationConfiguration:
         def chosen(value: int | None, default: int) -> int:
             return default if value is None else value
 
+        enemy_alliances = game.scenario.number_of_allyteams - 1
+        if self.maximum_enemy_alliances is not None and self.maximum_enemy_alliances < enemy_alliances:
+            raise ValueError(
+                f"maximum_enemy_alliances ({self.maximum_enemy_alliances}) is less than the game's {enemy_alliances}"
+            )
+        if self.version >= 3:  # one list per enemy alliance: the largest enemy alliance
+            enemy_units = max(counts[b] for a in agent_allyteams for b in range(len(counts)) if b != a)
+        else:  # every enemy alliance in one list
+            enemy_units = max(sum(counts) - counts[a] for a in agent_allyteams)
         return replace(
             self,
             maximum_ally_units=chosen(self.maximum_ally_units, max(counts[a] for a in agent_allyteams) - 1),
-            maximum_enemy_units=chosen(self.maximum_enemy_units, max(sum(counts) - counts[a] for a in agent_allyteams)),
+            maximum_enemy_units=chosen(self.maximum_enemy_units, enemy_units),
             maximum_units_per_enemy_allyteam=chosen(self.maximum_units_per_enemy_allyteam, max(counts)),
+            maximum_enemy_alliances=chosen(self.maximum_enemy_alliances, enemy_alliances),
         )
 
 

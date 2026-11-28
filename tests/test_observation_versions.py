@@ -146,17 +146,33 @@ def commander_arena(commander_death_ends_game: bool) -> ReinforcementLearningEnv
     )
 
 
+# The commanders of the version 3 tests: one allied (team 0) and one enemy (team 2), where units 2 and 5 are.
+RAW_WITH_COMMANDERS = {
+    **RAW,
+    "units": [
+        *RAW["units"],
+        {**RAW["units"][1], "id": 9, "unit": "armcom"},
+        {**RAW["units"][4], "id": 10, "unit": "armcom"},
+    ],
+    "unit_types": {**RAW["unit_types"], "armcom": RAW["unit_types"]["armstump"]},
+}
+
+
+def version_2_name(key: str) -> str | None:
+    """The key of version 2 holding the same entities as ``key`` of version 3; None for the actor's enemies."""
+    for new, old in (
+        ("actor_self_", "self_"),
+        ("actor_ally_alliance_", "ally_"),
+        ("critic_ally_alliance_", "allyteam0_"),
+        ("critic_enemy_alliance_1_", "allyteam1_"),
+        ("critic_enemy_alliance_2_", "allyteam2_"),
+    ):
+        if key.startswith(new):
+            return old + key[len(new) :]
+    return key if key in ("context", "command_mask") else None
+
+
 def test_version_3_is_version_2_with_is_vital_and_without_the_team_indicator():
-    # An allied commander (team 0) and an enemy one (team 2); the observer is a Pawn.
-    raw = {
-        **RAW,
-        "units": [
-            *RAW["units"],
-            {**RAW["units"][1], "id": 9, "unit": "armcom"},
-            {**RAW["units"][4], "id": 10, "unit": "armcom"},
-        ],
-        "unit_types": {**RAW["unit_types"], "armcom": RAW["unit_types"]["armstump"]},
-    }
     with_rule = commander_arena(commander_death_ends_game=True)
     version_2 = replace(with_rule, observation=replace(with_rule.observation, version=2))
     chassis = chassis_feature_names(with_rule.observation)
@@ -164,42 +180,65 @@ def test_version_3_is_version_2_with_is_vital_and_without_the_team_indicator():
     assert chassis == [*chassis_feature_names(version_2.observation), "is_vital"]
     assert state_feature_names(version_2.observation)[-1] == "allyteam_id_normalized"
     assert state_feature_names(with_rule.observation) == state_feature_names(version_2.observation)[:-1]
-    second = encode_observation(raw, OBSERVER, "armpw", version_2, MAP_SIZE)
-    third = encode_observation(raw, OBSERVER, "armpw", with_rule, MAP_SIZE)
-    for key, values in second.items():
+    second = encode_observation(RAW_WITH_COMMANDERS, OBSERVER, "armpw", version_2, MAP_SIZE)
+    third = encode_observation(RAW_WITH_COMMANDERS, OBSERVER, "armpw", with_rule, MAP_SIZE)
+    compared = 0
+    for key, values in third.items():
+        old = version_2_name(key)
+        if old is None or key.endswith("_counts"):
+            continue
         # The state loses its last column, the chassis gains one: both keep the columns of version 2 in front.
-        width = values.shape[-1] - 1 if key.endswith("_state") else values.shape[-1]
-        assert np.array_equal(third[key][..., :width], values[..., :width]), key
+        width = values.shape[-1] - 1 if key.endswith("_chassis") else values.shape[-1]
+        assert np.array_equal(values[..., :width], second[old][..., :width]), key
+        compared += 1
+    assert compared == 4 + 2 * 5 + 2 * 3 * 5 + 2  # self, the ally alliance's 2 lists, the critic's 6, context, mask
 
-    def vital_units(observation, category):
-        mask = observation[f"{category}_unit_mask"] == 1
-        return observation[f"{category}_units_chassis"][mask, -1].tolist()
+    def vital_units(observation, group):
+        mask = observation[f"{group}_unit_mask"] == 1
+        return sorted(observation[f"{group}_units_chassis"][mask, -1].tolist())
 
-    assert third["self_chassis"][-1] == 0  # a Pawn
-    # Rows are sorted by distance: the commander copies the position of the unit it was made from.
-    assert sorted(vital_units(third, "ally")) == [0, 0, 0, 1]
-    assert sorted(vital_units(third, "enemy")) == [0, 0, 0, 1]
-    assert sorted(vital_units(third, "allyteam1")) == [0, 0, 1]
+    assert third["actor_self_chassis"][-1] == 0  # a Pawn
+    assert vital_units(third, "actor_ally_alliance") == [0, 0, 0, 1]
+    assert vital_units(third, "actor_enemy_alliance_1") == [0, 0, 1]  # team 2
+    assert vital_units(third, "actor_enemy_alliance_2") == [0]  # team 3
+    assert vital_units(third, "critic_enemy_alliance_1") == [0, 0, 1]
     space = ReinforcementLearningEnvironment(with_rule).observation_space("team0_unit_0")
+    assert set(space) == {*third, "terrain"}  # the environment adds the terrain
     assert all(space[key].shape == values.shape for key, values in third.items())
 
     # Without the commander rule, a commander is a unit like the others.
-    without_rule = encode_observation(raw, OBSERVER, "armpw", commander_arena(False), MAP_SIZE)
-    assert vital_units(without_rule, "ally") == [0, 0, 0, 0]
-    assert vital_units(without_rule, "enemy") == [0, 0, 0, 0]
+    without_rule = encode_observation(RAW_WITH_COMMANDERS, OBSERVER, "armpw", commander_arena(False), MAP_SIZE)
+    assert vital_units(without_rule, "actor_ally_alliance") == [0, 0, 0, 0]
+    assert vital_units(without_rule, "actor_enemy_alliance_1") == [0, 0, 0]
+
+
+def test_version_3_gives_each_enemy_alliance_its_own_lists_and_empty_slots_beyond_them():
+    with_rule = commander_arena(commander_death_ends_game=True)
+    # Room for 4 enemy alliances in a game of 2: slots 3 and 4 stay empty.
+    four_slots = replace(with_rule, observation=replace(with_rule.observation, maximum_enemy_alliances=4))
+    observation = encode_observation(RAW_WITH_COMMANDERS, OBSERVER, "armpw", four_slots, MAP_SIZE)
+    state = state_feature_names(four_slots.observation)
+    x = state.index("x")
+
+    # Enemy alliance 1 is team 2 (units 5, 6, the commander 10 and the building 7), 2 is team 3 (unit 8).
+    first, second = "actor_enemy_alliance_1", "actor_enemy_alliance_2"
+    assert observation[f"{first}_unit_mask"].sum() == 3 and observation[f"{first}_building_mask"].sum() == 1
+    assert observation[f"{first}_buildings_state"][0, x] == pytest.approx(0.75)  # the building 7
+    assert observation[f"{second}_unit_mask"].sum() == 1
+    assert observation[f"{second}_units_state"][0, x] == pytest.approx(0.50)  # the unit 8
+    for slot in (3, 4):
+        for group in (f"actor_enemy_alliance_{slot}", f"critic_enemy_alliance_{slot}"):
+            assert not observation[f"{group}_unit_mask"].any() and not observation[f"{group}_counts"].any()
+    space = ReinforcementLearningEnvironment(four_slots).observation_space("team0_unit_0")
+    assert set(space) == {*observation, "terrain"}
+    assert all(space[key].shape == values.shape for key, values in observation.items())
+
+    # Fewer slots than the game's enemy alliances: refused.
+    with pytest.raises(ValueError, match="maximum_enemy_alliances"):
+        replace(with_rule, observation=replace(with_rule.observation, maximum_enemy_alliances=1))
 
 
 def test_version_3_counts_every_list_before_its_truncation():
-    # observation_fixture's game, a commander added on each side (teams 0 and 2), every list cut to one entity.
-    raw = {
-        **RAW,
-        "units": [
-            *RAW["units"],
-            {**RAW["units"][1], "id": 9, "unit": "armcom"},
-            {**RAW["units"][4], "id": 10, "unit": "armcom"},
-        ],
-        "unit_types": {**RAW["unit_types"], "armcom": RAW["unit_types"]["armstump"]},
-    }
     with_rule = commander_arena(commander_death_ends_game=True)
     cut = replace(
         with_rule,
@@ -210,22 +249,23 @@ def test_version_3_counts_every_list_before_its_truncation():
             maximum_units_per_enemy_allyteam=1,
         ),
     )
-    observation = encode_observation(raw, OBSERVER, "armpw", cut, MAP_SIZE)
+    observation = encode_observation(RAW_WITH_COMMANDERS, OBSERVER, "armpw", cut, MAP_SIZE)
 
     def counts(group):
         return np.expm1(observation[f"{group}_counts"]).round().astype(int).tolist()
 
     # (units, buildings, vital units). The observer (unit 1, a Pawn of team 0) is not among its allies.
-    assert counts("ally") == [4, 0, 1]  # units 2, 3, 4 and the commander 9
-    assert counts("enemy") == [4, 1, 1]  # units 5, 6, 8, the commander 10, the building 7
-    assert counts("allyteam0") == [5, 0, 1]  # the observer and its allies
-    assert counts("allyteam1") == [3, 1, 1]  # team 2: units 5, 6, commander 10, building 7
-    assert counts("allyteam2") == [1, 0, 0]  # team 3: unit 8
-    assert observation["ally_unit_mask"].sum() == 1  # the lists themselves are cut
-    space = ReinforcementLearningEnvironment(cut).observation_space("team0_unit_0")
-    assert set(space) == {*observation, "terrain"}  # the environment adds the terrain
-    assert all(space[key].shape == values.shape for key, values in observation.items())
+    assert counts("actor_ally_alliance") == [4, 0, 1]  # units 2, 3, 4 and the commander 9
+    assert counts("actor_enemy_alliance_1") == [3, 1, 1]  # team 2: units 5, 6, the commander 10, the building 7
+    assert counts("actor_enemy_alliance_2") == [1, 0, 0]  # team 3: unit 8
+    assert counts("critic_ally_alliance") == [5, 0, 1]  # the observer and its allies
+    assert counts("critic_enemy_alliance_1") == [3, 1, 1]
+    assert counts("critic_enemy_alliance_2") == [1, 0, 0]
+    assert observation["actor_ally_alliance_unit_mask"].sum() == 1  # the lists themselves are cut
+    assert observation["actor_enemy_alliance_1_unit_mask"].sum() == 1
 
     # Versions 1 and 2 have no counts.
     version_2 = replace(cut, observation=replace(cut.observation, version=2))
-    assert not any(key.endswith("_counts") for key in encode_observation(raw, OBSERVER, "armpw", version_2, MAP_SIZE))
+    assert not any(
+        key.endswith("_counts") for key in encode_observation(RAW_WITH_COMMANDERS, OBSERVER, "armpw", version_2, MAP_SIZE)
+    )
