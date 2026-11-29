@@ -150,6 +150,8 @@ from .start_script import FRAMES_PER_SECOND, MatchConfiguration
 from .units import COMMANDERS
 
 CONNECTION_TIMEOUT_SECONDS = 300
+# close(): how long the engine is given to end after a "quit" before it is killed.
+QUIT_DELAY_SECONDS = 2
 
 COMMAND_STATES = ("none", "move", "fight", "attack", "stop", "other")
 
@@ -800,8 +802,10 @@ class ReinforcementLearningEnvironment:
             with contextlib.suppress(OSError):
                 self._send({"type": "quit"})
         if self._process is not None:
+            # Under a "quit" the bridge AI stops, but the engine goes on running (a frozen window with graphics): it is
+            # killed once the AI had time to log it. No replay is recorded here (run.py records them).
             try:
-                self._process.wait(timeout=60)
+                self._process.wait(timeout=QUIT_DELAY_SECONDS)
             except subprocess.TimeoutExpired:
                 self._process.kill()
                 self._process.wait()
