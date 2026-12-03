@@ -474,6 +474,250 @@ def _shapes(observation: ObservationConfiguration, n_allyteams: int) -> dict[str
     return shapes
 
 
+class _DecisionTables:
+    """What the observations of one decision share, for one ObservationConfiguration (``seeing``): each unit's
+    chassis, weapons and state as rows of arrays, made once (the chassis and the weapons once per unit type); each
+    observation then picks its rows (_DecisionTables.observation). The critic's lists of version 3 see from no unit:
+    the same for every unit of an alliance, they are made once per alliance.
+
+    The lists are ordered by the squared distance computed by numpy, whose square (x * x) may differ from Python's
+    (x ** 2, until 2026-12-04) in the last bit: two units at the same distance to 1e-16 may come in the other order.
+    """
+
+    def __init__(
+        self,
+        raw: dict,
+        configuration: ReinforcementLearningEnvironmentConfiguration,
+        map_size: tuple[float, float],
+        allyteams: list[int],
+        seeing: ObservationConfiguration,
+    ):
+        self.raw = raw
+        self.configuration = configuration
+        self.map_size = map_size
+        self.allyteams = allyteams
+        self.seeing = seeing
+        self.n_allyteams = len(set(allyteams))
+        if seeing.version >= 3 and self.n_allyteams - 1 > seeing.maximum_enemy_alliances:
+            raise ValueError(
+                f"{self.n_allyteams - 1} enemy alliances, more than maximum_enemy_alliances "
+                f"({seeing.maximum_enemy_alliances})"
+            )
+        self.shapes = _shapes(seeing, self.n_allyteams)
+        self.groups = _groups(seeing, self.n_allyteams)
+        units = raw["units"]
+        self.units = units
+        self.unit_types: dict = raw.get("unit_types") or {}
+        self.index_of = {u["id"]: index for index, u in enumerate(units)}
+        commander_death_ends_game = configuration.game.scenario.commander_death_ends_game
+        self.is_vital = [bool(commander_death_ends_game and u["unit"] in COMMANDERS) for u in units]
+        self.identifiers = np.array([u["id"] for u in units], dtype=np.int64)
+        self.x = np.array([u["x"] for u in units], dtype=np.float64)
+        self.z = np.array([u["z"] for u in units], dtype=np.float64)
+        self.mobile = np.array(
+            [bool(self.unit_types.get(u["unit"], {}).get("can_move", 1)) for u in units], dtype=bool
+        )
+        self.team_allyteam = np.array([allyteams[u["team"]] for u in units], dtype=np.int64)
+
+        n = len(units)
+        max_weapons = seeing.maximum_weapons_per_unit
+        self.chassis = np.zeros((n, len(chassis_feature_names(seeing))), dtype=np.float32)
+        self.weapons = np.zeros((n, max_weapons, len(weapon_feature_names(seeing))), dtype=np.float32)
+        self.weapon_mask = np.zeros((n, max_weapons), dtype=np.float32)
+        chassis_of: dict[tuple[str, bool], list[float]] = {}
+        weapons_of: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        # Each unit's state seen by itself (the features relative to an observer are set by each observation), with
+        # its orders seen (by its alliance) and hidden (by the others).
+        state_names = state_feature_names(seeing)
+        self.seen_state = np.zeros((n, len(state_names)), dtype=np.float64)
+        self.hidden_state = np.zeros((n, len(state_names)), dtype=np.float64)
+        for index, unit in enumerate(units):
+            name = unit["unit"]
+            unit_type = self.unit_types.get(name, {})
+            if (name, self.is_vital[index]) not in chassis_of:
+                chassis_of[name, self.is_vital[index]] = _chassis_features(unit, unit_type, seeing, self.is_vital[index])
+            self.chassis[index] = chassis_of[name, self.is_vital[index]]
+            if name not in weapons_of:
+                weapons_of[name] = _unit_weapons(unit_type, seeing, configuration)
+            self.weapons[index], self.weapon_mask[index] = weapons_of[name]
+            self.seen_state[index] = _state_features(unit, unit, configuration, map_size, seeing)
+            self.hidden_state[index] = _state_features(_hidden_orders(unit), unit, configuration, map_size, seeing)
+        self.relative_columns = [state_names.index(name) for name in OBSERVER_RELATIVE_FEATURES]
+        self.team_indicator_column = (
+            state_names.index(TEAM_INDICATOR_FEATURES[0]) if TEAM_INDICATOR_FEATURES[0] in state_names else None
+        )
+        critic_names = critic_state_feature_names(seeing)
+        self.critic_columns = [index for index, name in enumerate(state_names) if name in critic_names]
+        # The critic's keys of version 3, by alliance of the observer.
+        self._critic_keys: dict[int, dict[str, np.ndarray]] = {}
+
+    def _relative_alliances(self, observer_allyteam: int) -> np.ndarray:
+        """Each unit's alliance seen from ``observer_allyteam`` (relative_allyteams)."""
+        relative = relative_allyteams(self.allyteams, observer_allyteam)
+        return np.array([relative[allyteam] for allyteam in self.team_allyteam.tolist()], dtype=np.int64)
+
+    def _units_and_buildings(self, selected: np.ndarray, key: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """The units, then the buildings, among the ``selected`` ones (a boolean per unit), each by ``key`` (stable:
+        equal keys keep the order of raw["units"])."""
+        lists = []
+        for mobile in (True, False):
+            indices = np.nonzero(selected & (self.mobile == mobile))[0]
+            lists.append(indices[np.argsort(key[indices], kind="stable")])
+        return lists[0], lists[1]
+
+    def _fill(
+        self,
+        observation: dict[str, np.ndarray],
+        group: str,
+        members: tuple[np.ndarray, np.ndarray],
+        relative: np.ndarray,
+        observer: int | None,
+    ) -> None:
+        """Writes the lists of ``group`` (_groups) from ``members`` (the indices of its units and of its buildings,
+        before truncation); ``observer``: the index of the observing unit, None for the critic of version 3."""
+        seeing = self.seeing
+        drawn = seeing.version >= 3 and _is_critic(group)
+        rows_of = self.groups[group]
+        size_x, size_z = self.map_size
+        for kind, entities, rows in zip(("units", "buildings"), members, rows_of, strict=True):
+            prefix = f"{group}_{kind}"
+            if drawn:
+                alliance = 0 if group == "critic_ally_alliance" else int(group.rsplit("_", 1)[1])
+                absolute = self.allyteams_of_relative[alliance]
+                seed = (self.raw["episode"], self.raw["episode_frame"], absolute, kind)
+                kept = np.array(
+                    _drawn(entities.tolist(), rows, lambda index: self.is_vital[index], seed), dtype=np.int64
+                )
+            else:
+                kept = entities[:rows]
+            count = len(kept)
+            if count == 0:
+                continue
+            state = np.where((relative[kept] != 0)[:, None], self.hidden_state[kept], self.seen_state[kept])
+            if observer is not None:
+                relative_x = (self.x[kept] - self.x[observer]) * size_x
+                relative_z = (self.z[kept] - self.z[observer]) * size_z
+                state[:, self.relative_columns[0]] = relative_x / DISTANCE_SCALE
+                state[:, self.relative_columns[1]] = relative_z / DISTANCE_SCALE
+                state[:, self.relative_columns[2]] = np.hypot(relative_x, relative_z) / DISTANCE_SCALE
+            if self.team_indicator_column is not None:
+                state[:, self.team_indicator_column] = relative[kept] / max(self.n_allyteams - 1, 1)
+            if drawn:
+                state = state[:, self.critic_columns]
+            observation[f"{prefix}_chassis"][:count] = self.chassis[kept]
+            observation[f"{prefix}_state"][:count] = state
+            observation[_mask_key(group, kind)][:count] = 1.0
+            observation[f"{prefix}_weapons"][:count] = self.weapons[kept]
+            observation[f"{prefix}_weapon_mask"][:count] = self.weapon_mask[kept]
+        if seeing.version >= 3:
+            vital = sum(self.is_vital[index] for index in (*members[0].tolist(), *members[1].tolist()))
+            observation[f"{group}_counts"][:] = [
+                float(np.log1p(number)) for number in (len(members[0]), len(members[1]), vital)
+            ]
+
+    def observation(self, unit_id: int, unit_name: str) -> dict[str, np.ndarray]:
+        """The observation of the agent whose unit is ``unit_id`` (encode_observation)."""
+        seeing = self.seeing
+        configuration = self.configuration
+        observation = {key: np.zeros(shape, dtype=np.float32) for key, shape in self.shapes.items()}
+        observation["command_mask"][:] = [
+            float(command in configuration.action.allowed_commands(unit_name)) for command in COMMANDS
+        ]
+        observer = self.index_of.get(unit_id)
+        if observer is None:
+            return observation
+        observer_unit = self.units[observer]
+        observer_allyteam = self.allyteams[observer_unit["team"]]
+        relative = self._relative_alliances(observer_allyteam)
+        self.allyteams_of_relative = {
+            number: allyteam for allyteam, number in relative_allyteams(self.allyteams, observer_allyteam).items()
+        }
+
+        self_prefix = _self_prefix(seeing)
+        observer_type = self.unit_types.get(unit_name, {})
+        observation[f"{self_prefix}_chassis"][:] = _chassis_features(
+            observer_unit, observer_type, seeing, self.is_vital[observer]
+        )
+        observation[f"{self_prefix}_state"][:] = _state_features(
+            observer_unit, observer_unit, configuration, self.map_size, seeing, 0.0
+        )
+        observation[f"{self_prefix}_weapons"], observation[f"{self_prefix}_weapon_mask"] = _unit_weapons(
+            observer_type, seeing, configuration
+        )
+        observation["context"][:] = _context_features(
+            self.raw["episode_frame"], self.raw.get("frames_since_previous_decision", 0), configuration, self.map_size
+        )
+
+        size_x, size_z = self.map_size
+        distance_squared = ((self.x - self.x[observer]) * size_x) ** 2 + ((self.z - self.z[observer]) * size_z) ** 2
+        others = self.identifiers != unit_id
+        allies = self._units_and_buildings((relative == 0) & others, distance_squared)
+        enemy_alliances = {
+            t: self._units_and_buildings(relative == t, distance_squared) for t in range(1, self.n_allyteams)
+        }
+        if seeing.version <= 2:
+            members = {
+                "ally": allies,
+                "enemy": self._units_and_buildings(relative != 0, distance_squared),
+                "allyteam0": (np.concatenate([[observer], allies[0]]).astype(np.int64), allies[1]),
+                **{f"allyteam{t}": enemy_alliances[t] for t in range(1, self.n_allyteams)},
+            }
+            for group in self.groups:
+                if group in members:
+                    self._fill(observation, group, members[group], relative, observer)
+            return observation
+
+        members = {
+            "actor_ally_alliance": allies,
+            **{f"actor_enemy_alliance_{t}": enemy_alliances[t] for t in range(1, self.n_allyteams)},
+        }
+        for group in self.groups:
+            if group in members:
+                self._fill(observation, group, members[group], relative, observer)
+        # The critic sees from no unit: each alliance whole, in the order of the unit numbers; the same for the whole
+        # alliance of the observer.
+        if observer_allyteam not in self._critic_keys:
+            critic = {key: np.zeros(shape, dtype=np.float32) for key, shape in self.shapes.items()}
+            critic_members = {
+                "critic_ally_alliance": self._units_and_buildings(relative == 0, self.identifiers),
+                **{
+                    f"critic_enemy_alliance_{t}": self._units_and_buildings(relative == t, self.identifiers)
+                    for t in range(1, self.n_allyteams)
+                },
+            }
+            for group in self.groups:
+                if group in critic_members:
+                    self._fill(critic, group, critic_members[group], relative, None)
+            self._critic_keys[observer_allyteam] = {
+                key: values for key, values in critic.items() if key.startswith("critic_")
+            }
+        for key, values in self._critic_keys[observer_allyteam].items():
+            observation[key][...] = values
+        return observation
+
+
+def encode_observations(
+    raw: dict,
+    observers: list[tuple[int, str, ObservationConfiguration | None]],
+    configuration: ReinforcementLearningEnvironmentConfiguration,
+    map_size: tuple[float, float],
+    allyteams: list[int] | None = None,
+) -> list[dict[str, np.ndarray]]:
+    """The observations of several agents in the same game state, each given (its unit's number, its unit's name,
+    what it sees: its ObservationConfiguration, None for the environment's); see encode_observation. What they share
+    is made once (_DecisionTables)."""
+    if allyteams is None:
+        allyteams = configuration.game.scenario.allyteams
+    tables: dict[int, _DecisionTables] = {}
+    observations = []
+    for unit_id, unit_name, observation_configuration in observers:
+        seeing = observation_configuration or configuration.observation
+        if id(seeing) not in tables:
+            tables[id(seeing)] = _DecisionTables(raw, configuration, map_size, allyteams, seeing)
+        observations.append(tables[id(seeing)].observation(unit_id, unit_name))
+    return observations
+
+
 def encode_observation(
     raw: dict,
     unit_id: int,
@@ -487,27 +731,10 @@ def encode_observation(
 
     ``allyteams`` gives the alliance of each team (default: the scenario's). Allies are the units of the agent's
     alliance, enemies those of the other alliances, whose current orders are hidden. ``observation_configuration``:
-    what the agent sees (default: the environment's, configuration.observation). The keys: _groups.
+    what the agent sees (default: the environment's, configuration.observation). The keys: _groups. For several
+    agents at once: encode_observations.
     """
-    if allyteams is None:
-        allyteams = configuration.game.scenario.allyteams
-    seeing = observation_configuration or configuration.observation
-    n_allyteams = len(set(allyteams))
-    n_enemy_allyteams = max(n_allyteams - 1, 1)
-    if seeing.version >= 3 and n_allyteams - 1 > seeing.maximum_enemy_alliances:
-        raise ValueError(
-            f"{n_allyteams - 1} enemy alliances, more than maximum_enemy_alliances ({seeing.maximum_enemy_alliances})"
-        )
-    observation = {key: np.zeros(shape, dtype=np.float32) for key, shape in _shapes(seeing, n_allyteams).items()}
-    observation["command_mask"][:] = [
-        float(command in configuration.action.allowed_commands(unit_name)) for command in COMMANDS
-    ]
-
-    units = {u["id"]: u for u in raw["units"]}
-    unit_types_data: dict = raw.get("unit_types") or {}
-    observer = units.get(unit_id)
-    if observer is None:
-        return observation
+    return encode_observations(raw, [(unit_id, unit_name, observation_configuration)], configuration, map_size, allyteams)[0]
 
     # Alliances relative to the observer: 0 for its own, 1.. for the enemy alliances.
     relative = relative_allyteams(allyteams, allyteams[observer["team"]])
@@ -931,20 +1158,25 @@ class ReinforcementLearningEnvironment:
             )
             for allyteam in {self._allyteams[team] for team in self.agent_teams}
         }
-        observations = {}
-        for index, agent in enumerate(self.possible_agents):
-            if agent in agents:
-                observation = encode_observation(
-                    raw,
-                    self._agent_unit_ids[agent],
+        indices = [index for index, agent in enumerate(self.possible_agents) if agent in agents]
+        encoded = encode_observations(
+            raw,
+            [
+                (
+                    self._agent_unit_ids[self.possible_agents[index]],
                     self.agent_unit_names[index],
-                    self.configuration,
-                    self._map_size,
-                    self._allyteams,
                     self._team_observations[self.agent_teams[index]],
                 )
-                observation["terrain"] = terrains[self._allyteams[self.agent_teams[index]]]
-                observations[agent] = observation
+                for index in indices
+            ],
+            self.configuration,
+            self._map_size,
+            self._allyteams,
+        )
+        observations = {}
+        for index, observation in zip(indices, encoded, strict=True):
+            observation["terrain"] = terrains[self._allyteams[self.agent_teams[index]]]
+            observations[self.possible_agents[index]] = observation
         return observations
 
     def _information(self, raw: dict, allyteam: int) -> dict:
