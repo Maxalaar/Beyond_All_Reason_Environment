@@ -1,9 +1,8 @@
 # Build bridge_ai.c into libSkirmishAI.so.
-# Usage: make REPO_ROOT=<path-to-repo-root>
+# Usage: make (the engine headers are in include/, see include/README.md)
 # Called automatically by installation.build_bridge_ai().
 
-REPO_ROOT     ?= ../../..
-INTERFACE_DIR  = $(REPO_ROOT)/reference/RecoilEngine/rts
+INTERFACE_DIR  = include
 CC             = gcc
 CFLAGS         = -fPIC -shared -O2 -std=c99 -lm \
                  -DBUILDING_AI -DBUILDING_SKIRMISH_AI \

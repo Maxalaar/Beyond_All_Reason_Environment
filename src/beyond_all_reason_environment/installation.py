@@ -11,7 +11,8 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
-# Pinned versions: change them together and re-run scripts/download_game_data.py.
+# Pinned versions: change them together and re-run scripts/download_game_data.py (a new ENGINE_VERSION also
+# needs the headers of bridge_ai/include/ copied again from its tag, see bridge_ai/include/README.md).
 # The engine version is the one the official launcher uses (BYAR-Chobby dist_cfg/config.json).
 ENGINE_VERSION = "2026.07.04"
 GAME_VERSION = "Beyond All Reason test-31630-d0ec39b"
@@ -48,7 +49,8 @@ def build_bridge_ai() -> None:
     print("Compiling BridgeAI...")
     gcc = ["gcc"] if shutil.which("gcc") else ["nix", "shell", "nixpkgs#gcc", "--command", "gcc"]
     # Compile directly without make to avoid needing make in PATH.
-    interface_dir = REPOSITORY_ROOT / "reference" / "RecoilEngine" / "rts"
+    # Headers of the engine's Skirmish AI interface, copied at the pinned engine tag (bridge_ai/include/README.md).
+    interface_dir = BRIDGE_AI_SOURCE_DIRECTORY / "include"
     subprocess.run(
         [
             *gcc,
