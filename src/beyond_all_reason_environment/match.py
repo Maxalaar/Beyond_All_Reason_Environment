@@ -79,9 +79,12 @@ def graphics_library_path() -> str:
     """SDL2, X11 and OpenAL for the graphical engine, which NixOS does not expose globally.
 
     Inside `nix develop` they come from an environment variable; anywhere else (conda, plain Python)
-    they are built once by Nix from flake.nix and then reused from the Nix store.
+    they are built once by Nix from flake.nix and then reused from the Nix store. Without Nix (another
+    distribution: Debian, 2026-12-03), the system's libraries are found by the loader: nothing to add.
     """
     path = os.environ.get("BEYOND_ALL_REASON_GRAPHICS_LIBRARY_PATH")
+    if path is None and shutil.which("nix") is None:
+        return ""
     if path is None:
         output = subprocess.run(
             ["nix", "build", "--no-link", "--print-out-paths", f"{REPOSITORY_ROOT}#graphics-libraries"],
