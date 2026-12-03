@@ -94,7 +94,10 @@ def graphics_library_path() -> str:
 
 
 # An engine without a window keeps no memory pool for its images: ~0.4 GB of the ~4.2 GB of an engine.
-HEADLESS_ENGINE_SETTINGS = {"TextureMemPoolSize": "0"}
+# HangTimeout: the engine's watchdog stops an engine whose main thread waits more than this many seconds (60 by
+# default). A training's engine waits for its next action through the learner's update and the checkpoint: 44 s of
+# update plus ~15 s of checkpoint stopped every engine at 60 s (2026-12-02).
+HEADLESS_ENGINE_SETTINGS = {"TextureMemPoolSize": "0", "HangTimeout": "600"}
 
 
 def engine_settings(graphics: GraphicsConfiguration) -> dict[str, str]:
