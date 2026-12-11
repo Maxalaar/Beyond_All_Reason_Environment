@@ -126,7 +126,10 @@ def _mapinfo_lua(name: str, width_sq: int, height_sq: int) -> str:
         f'    shortname   = "{name}",\n'
         f'    description = "Auto-generated flat arena for RL training",\n'
         f'    author      = "flat_map.py",\n'
-        f'    version     = "1",\n'
+        # No version: the engine names an archive "<name> <version>" when the version is not found in its name
+        # (flat_arena_2048x2048 became "flat_arena_2048x2048 1", which the start script's MapName did not find;
+        # flat_arena_1024x1024 kept its name only because it holds a "1").
+        f'    version     = "",\n'
         f'    mapfile     = "maps/{name}.smf",\n'
         f"    maphardness = 100.0,\n"
         f"    gravity     = 130.0,\n"
