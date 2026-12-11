@@ -100,7 +100,12 @@ def graphics_library_path() -> str:
 # HangTimeout: the engine's watchdog stops an engine whose main thread waits more than this many seconds (60 by
 # default). A training's engine waits for its next action through the learner's update and the checkpoint: 44 s of
 # update plus ~15 s of checkpoint stopped every engine at 60 s (2026-12-02).
-HEADLESS_ENGINE_SETTINGS = {"TextureMemPoolSize": "0", "HangTimeout": "600"}
+# WorkerThreadCount: the engine's thread pool, the main thread included. By default the engine takes one worker per
+# core (19 on a 40-thread machine): with many engines side by side, hundreds of threads compete and the system spends
+# a third of the CPU switching them. Measured on 40 threads (2026-12-04), random actions, agent steps per second:
+# 12 engines 1811 by default, 4275 with 2 (one worker), 4185 with 1; 16 engines 1410 by default, 5024 with 2; with 2,
+# 20 engines 5340, 24 5337, 28 4835, 32 3990. 2 engines (a desktop): 575 by default, 815 with 2.
+HEADLESS_ENGINE_SETTINGS = {"TextureMemPoolSize": "0", "HangTimeout": "600", "WorkerThreadCount": "2"}
 
 
 def engine_settings(graphics: GraphicsConfiguration) -> dict[str, str]:
