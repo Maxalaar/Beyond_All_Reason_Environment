@@ -121,9 +121,10 @@ class GraphicsConfiguration:
     video_path: Path | str | None = None
     # Images per second of the video.
     video_frame_rate: int = 30
-    # Game seconds per second of video: 2 plays the game twice as fast (chosen with the user, 2026-10-25), one image
-    # every 30 * video_speed / video_frame_rate game frames.
-    video_speed: float = 2.0
+    # Game seconds per second of video, one image every 30 * video_speed / video_frame_rate game frames: real time
+    # (chosen with the user, 2026-12-16; twice as fast from 2026-10-25). A {date} in video_path is replaced by the date
+    # and time the engine starts (video_recording.resolved_video_path).
+    video_speed: float = 1.0
 
     @property
     def all_hidden_widgets(self) -> tuple[str, ...]:

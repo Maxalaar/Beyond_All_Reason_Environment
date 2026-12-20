@@ -4,9 +4,9 @@ in memory (/dev/shm), and a watcher process feeds them to ffmpeg, which encodes 
 frame once read. Only the game's image is recorded, whatever screen or window it is on, with no question asked.
 
 The video follows the game's time, not the clock's: one image every 30 * video_speed / video_frame_rate game frames,
-played at video_frame_rate images per second (video_speed game seconds per second of video). It is smooth however
-slow the machine, whatever game_speed the window runs at. Saving an image takes ~10 ms (1600x900), which slows the
-window a little.
+played at video_frame_rate images per second (video_speed game seconds per second of video; 1 by default: real
+time). It is smooth however slow the machine, whatever game_speed the window runs at. Saving an image takes ~10 ms
+(1600x900), which slows the window a little.
 
 Why not a screen recorder: on GNOME Wayland with the NVIDIA card, X11 captures (ffmpeg x11grab, also of a nested
 Xwayland) are black, and gpu-screen-recorder records a screen chosen by the desktop, not the game's window
@@ -18,8 +18,6 @@ the video when the engine ends, however the caller ends (the engine dies with it
 """
 
 import argparse
-import glob
-import re
 import shutil
 import subprocess
 import sys
@@ -38,14 +36,30 @@ GAME_FRAMES_PER_SECOND = 30
 POLL_SECONDS = 0.005
 
 
-def next_video_path(directory: Path, name: str) -> Path:
-    """<directory>/<name>_<number>.mp4, numbered from 1 after the videos of that name already there."""
-    numbers = [
-        int(match.group(1))
-        for path in directory.glob(f"{glob.escape(name)}_*.mp4")
-        if (match := re.fullmatch(rf"{re.escape(name)}_(\d+)\.mp4", path.name))
-    ]
-    return directory / f"{name}_{max(numbers, default=0) + 1}.mp4"
+# In a video_path, replaced by the date and time the engine starts (each game of a run its own video).
+DATE_FIELD = "{date}"
+DATE_FORMAT = "%Y-%m-%d_%H-%M-%S"
+
+
+def dated_video_path(directory: Path, name: str) -> Path:
+    """<directory>/<name>_{date}.mp4: each engine started records into a video of its own, dated when it starts
+    (decided with Beyond_All_Reason_Reinforcement_Learning's user, 2026-12-16; numbered once per run before, the games
+    of a run overwrote one another's video)."""
+    return directory / f"{name}_{DATE_FIELD}.mp4"
+
+
+def resolved_video_path(video_path: Path | str) -> Path:
+    """``video_path`` with its {date} replaced by now, made unique if a video of that second is already there."""
+    text = str(video_path)
+    if DATE_FIELD not in text:
+        return Path(text)
+    date = time.strftime(DATE_FORMAT)
+    path = Path(text.replace(DATE_FIELD, date))
+    number = 2
+    while path.exists():
+        path = Path(text.replace(DATE_FIELD, f"{date}_{number}"))
+        number += 1
+    return path
 
 
 def capture_interval(graphics: GraphicsConfiguration) -> int:
@@ -68,7 +82,7 @@ def start_video_recording(
     engine: subprocess.Popen, frames_directory: Path, graphics: GraphicsConfiguration, log_path: Path
 ) -> None:
     """Start the watcher that encodes the frames of ``engine`` into ``graphics.video_path`` until it ends."""
-    video_path = Path(graphics.video_path).resolve()  # pyright: ignore[reportArgumentType]
+    video_path = resolved_video_path(graphics.video_path).resolve()  # pyright: ignore[reportArgumentType]
     video_path.parent.mkdir(parents=True, exist_ok=True)
     setsid = shutil.which("setsid")
     detached = [setsid, "--fork"] if setsid else []

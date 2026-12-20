@@ -27,6 +27,9 @@ _TERRAIN_COLOR = (12 << 11) | (30 << 5) | 8  # 25544 in RGB565
 
 # Sky and distant fog, red, green, blue in [0, 1]: near black, a little green like the terrain.
 _BACKGROUND_COLOR = "0.05, 0.06, 0.04"
+# No fog: it starts and ends beyond the view distance (fractions of it).
+_NO_FOG_START = 10.0
+_NO_FOG_END = 11.0
 
 # Flat terrain height (elmos above sea level); must be > 0 to avoid water.
 _TERRAIN_HEIGHT = 100.0
@@ -48,10 +51,13 @@ def _solid_dxt1(width_px: int, height_px: int, rgb565: int) -> bytes:
 
 
 def _smt_bytes(name: str) -> bytes:
-    """SMT file content: one solid-colour 32×32 DXT1 tile."""
+    """SMT file content: one solid-colour 32×32 DXT1 tile, with its mipmaps."""
     # Header: magic(16) + version(4) + numTiles(4) + tileSize(4) + compressionType(4)
     header = b"spring tilefile\0" + struct.pack("<4i", 1, 1, _TILE_SIZE, 1)
-    tile = _solid_dxt1(_TILE_SIZE, _TILE_SIZE, _TERRAIN_COLOR)  # 512 bytes
+    # A tile is stored with its mipmaps, 32, 16, 8 and 4 texels wide (680 bytes), which the engine draws the far
+    # ground with. Until 2026-12-16 only the 32×32 level was written (512 bytes): the engine read zeros, black, for
+    # the others, and the ground went black with distance (the whole 2048-elmo map, its camera twice as far).
+    tile = b"".join(_solid_dxt1(size, size, _TERRAIN_COLOR) for size in (32, 16, 8, 4))  # 512 + 128 + 32 + 8 bytes
     return header + tile
 
 
@@ -138,13 +144,14 @@ def _mapinfo_lua(name: str, width_sq: int, height_sq: int) -> str:
         f"    extractorradius = 500.0,\n"
         f"    notDeformable   = true,\n"
         # Without an atmosphere, the engine's default fog whitens the view from near the camera on, and a blue sky
-        # meets the dark ground beyond the map edge. A dark sky, and a fog of its colour far away (fractions of
-        # the view distance): beyond the map, the ground fades into it.
+        # meets the dark ground beyond the map edge. A dark sky, and no fog (the user's choice, 2026-12-16): its start
+        # and end are fractions of the view distance, put beyond it. With a fog from half of it (until 2026-12-16),
+        # the camera of the 2048-elmo map, twice as far, saw the whole map almost black.
         f"    atmosphere = {{\n"
         f"        skyColor = {{ {_BACKGROUND_COLOR} }},\n"
         f"        fogColor = {{ {_BACKGROUND_COLOR} }},\n"
-        f"        fogStart = 0.5,\n"
-        f"        fogEnd   = 1.0,\n"
+        f"        fogStart = {_NO_FOG_START},\n"
+        f"        fogEnd   = {_NO_FOG_END},\n"
         f"    }},\n"
         f"    smf = {{\n"
         f"        minheight = {_HEIGHT_MIN},\n"
@@ -187,17 +194,21 @@ def generate_flat_map(name: str, width_sq: int, height_sq: int) -> Path:
 
 
 def ensure_flat_map(name: str, width_sq: int, height_sq: int) -> Path:
-    """Generate the flat map only if the archive does not exist, or holds another mapinfo.lua (written by an older
-    flat_map.py)."""
+    """Generate the flat map only if the archive does not exist, or holds another mapinfo.lua or tile file (written by
+    an older flat_map.py)."""
     output = GAME_DATA_DIRECTORY / "maps" / f"{name}.sdz"
-    if not output.exists() or _archived_mapinfo(output) != _mapinfo_lua(name, width_sq, height_sq):
+    if (
+        not output.exists()
+        or _archived(output, "mapinfo.lua") != _mapinfo_lua(name, width_sq, height_sq).encode()
+        or _archived(output, f"maps/{name}.smt") != _smt_bytes(name)
+    ):
         generate_flat_map(name, width_sq, height_sq)
     return output
 
 
-def _archived_mapinfo(archive: Path) -> str | None:
+def _archived(archive: Path, member: str) -> bytes | None:
     try:
         with zipfile.ZipFile(archive) as zf:
-            return zf.read("mapinfo.lua").decode()
+            return zf.read(member)
     except (zipfile.BadZipFile, KeyError):
         return None
