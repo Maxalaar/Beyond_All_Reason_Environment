@@ -11,6 +11,7 @@ from .combined_arms_arena import combined_arms_arena
 from .combined_arms_commander_arena import combined_arms_commander_arena
 from .combined_arms_commander_large_arena import combined_arms_commander_large_arena
 from .combined_arms_commander_arena_rear_spawn import combined_arms_commander_arena_rear_spawn
+from .combined_arms_commander_factories import combined_arms_commander_factories
 from .combined_arms_symmetric_arena import combined_arms_symmetric_arena
 from .five_versus_five import five_versus_five
 from .five_versus_five_arena import five_versus_five_arena
@@ -24,6 +25,7 @@ __all__ = [
     "combined_arms_commander_arena",
     "combined_arms_commander_large_arena",
     "combined_arms_commander_arena_rear_spawn",
+    "combined_arms_commander_factories",
     "combined_arms_symmetric_arena",
     "five_versus_five",
     "five_versus_five_arena",

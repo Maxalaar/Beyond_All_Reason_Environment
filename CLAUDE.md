@@ -118,6 +118,17 @@ so the environment must match its interface (to confirm).
   spawn_zone (a point for deterministic spawns: one_versus_one). Replaced group_separation/group_spread/spawn_jitter/
   spawn_x_range. scenarios/armada_versus_cortex_battle.py: 300 vs 300 tier 1 mixed units on Red Comet, run
   configuration of the same name with two AttackNearest (headless: Cortex won in 3.7 game minutes, 24 s).
+- Factories (agreed 2026-12-22; scenarios/combined_arms_commander_factories.py): the user sees the game as three parts
+  (extraction, production, combat) and trains the combat first. TeamConfiguration.factories (production.py: the
+  game's own factories, RepeatQueue for now, later BARb or a learnt policy), income (Income, visible in the scenario:
+  it sets the pace, the factories building 5 times faster than the game's), maximum_units (in a whole game);
+  ScenarioConfiguration.random_bases draws one base per team (any placement, any number of teams). The gadget
+  reinforcement_learning_production.lua runs them. Pawns come from the Bot Lab, Stouts and Shellshockers from the
+  Vehicle Plant. The environment refuses them until agents can appear during a game (next step: a unit out of a factory
+  takes the next free agent of its team, never one already used).
+  AttackNearest(keep_commander_back=True): otherwise it sends its commander to the front and games last ~40 s.
+  No starting army, bases at least 1300 elmos apart (the user's choice): AttackNearest against itself, 120 games:
+  60-58, 2 timeouts, 4.2 minutes on average, ~92 units per side.
 - Teams and alliances (agreed 2026-10-18): TeamConfiguration.allyteam groups teams (None = alone);
   ScenarioConfiguration.allyteams numbers them 0.. in order of appearance. Agents are the teams with Agent(), on any
   team and on several (self-play); agents are named team<t>_unit_<k>. One BridgeAI (first agent team) talks to

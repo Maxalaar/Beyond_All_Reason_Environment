@@ -1,4 +1,5 @@
-"""All mobile units of Beyond All Reason, organised by faction → type → tier, and each faction's commander.
+"""All mobile units of Beyond All Reason, organised by faction → type → tier, each faction's commander, and the
+factories of tier 1 of Armada and Cortex.
 
 Use for IDE autocomplete in scenario configurations::
 
@@ -411,6 +412,24 @@ class _LegionSeaplaneT1:
     ladon = "legsptorpgunship"  # Ladon
 
 
+class _ArmadaFactoryT1:
+    bot_lab = "armlab"  # Bot Lab: builds the bots of tier 1
+    vehicle_plant = "armvp"  # Vehicle Plant: builds the vehicles of tier 1
+
+
+class _CortexFactoryT1:
+    bot_lab = "corlab"  # Bot Lab
+    vehicle_plant = "corvp"  # Vehicle Plant
+
+
+class _ArmadaFactory:
+    t1 = _ArmadaFactoryT1
+
+
+class _CortexFactory:
+    t1 = _CortexFactoryT1
+
+
 class _ArmadaBot:
     t1 = _ArmadaBotT1
     t2 = _ArmadaBotT2
@@ -503,6 +522,7 @@ class _Armada:
     ship = _ArmadaShip
     hovercraft = _ArmadaHovercraft
     seaplane = _ArmadaSeaplane
+    factory = _ArmadaFactory  # buildings, for TeamConfiguration.factories
 
 
 class _Cortex:
@@ -513,6 +533,7 @@ class _Cortex:
     ship = _CortexShip
     hovercraft = _CortexHovercraft
     seaplane = _CortexSeaplane
+    factory = _CortexFactory
 
 
 class _Legion:

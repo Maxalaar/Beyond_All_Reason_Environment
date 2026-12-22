@@ -3,7 +3,7 @@
     DoNothing()                       the units keep their default states and receive no order
     Passive()                         the units do not move and do not shoot
     HoldAndFire()                     the units do not move and shoot what comes in range
-    AttackNearest(interval_seconds)   every interval, each unit attacks the nearest enemy
+    AttackNearest(interval_seconds)   every interval, each unit attacks the nearest enemy (the commander can stay back)
     BuiltInArtificialIntelligence()   an artificial intelligence of the game: BARb by default
     Agent()                           the agents of the reinforcement learning environment, played from Python
 
@@ -81,6 +81,8 @@ class AttackNearest(Controller):
     nearest enemy while fighting (attack-move) when it sees none."""
 
     interval_seconds: float = 1.0
+    # The commander gets no order: it stays where it starts, and fires at what comes near.
+    keep_commander_back: bool = False
 
     def __post_init__(self) -> None:
         if self.interval_frames < 1:
@@ -94,7 +96,7 @@ class AttackNearest(Controller):
         return (FIRE_AT_WILL, MANOEUVRE)
 
     def gadget_script(self) -> str | None:
-        return f"attack_nearest,{self.interval_frames}"
+        return f"attack_nearest,{self.interval_frames}" + (",1" if self.keep_commander_back else "")
 
 
 @dataclass(frozen=True)

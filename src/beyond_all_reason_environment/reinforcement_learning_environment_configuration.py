@@ -166,6 +166,8 @@ class ReinforcementLearningEnvironmentConfiguration:
                 "the environment needs scenario.full_vision: the engine drops attack orders on units the team does "
                 "not see"
             )
+        if any(team.factories for team in scenario.teams):
+            raise ValueError("the environment does not follow units built during the game yet: no factories")
         for team in scenario.teams:
             if not isinstance(team.side, str):
                 raise ValueError(f"the environment needs one faction per team, not {team.side!r}")

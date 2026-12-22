@@ -11,6 +11,7 @@ The archive layout:
 
 import os
 import struct
+import threading
 import zipfile
 from pathlib import Path
 
@@ -183,7 +184,7 @@ def generate_flat_map(name: str, width_sq: int, height_sq: int) -> Path:
     output.parent.mkdir(parents=True, exist_ok=True)
 
     # Written beside, then moved into place: an engine starting meanwhile reads the old archive or the new one.
-    temporary = output.with_name(f"{output.name}.{os.getpid()}.tmp")
+    temporary = output.with_name(f"{output.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("mapinfo.lua", _mapinfo_lua(name, width_sq, height_sq))
         zf.writestr(f"maps/{name}.smf", _smf_bytes(name, width_sq, height_sq))

@@ -6,11 +6,12 @@ commander and its economy) or, when ``units`` is given, with exactly these units
 extension's gadget places them at the start of the game, or at each reset of the reinforcement learning environment.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
 from .installation import DEFAULT_MAP
+from .production import Factory, Income
 from .start_script import FRAMES_PER_SECOND, Side
 from .units import COMMANDERS
 
@@ -40,6 +41,29 @@ class SpawnZone:
             raise ValueError(f"a spawn zone needs 0 <= minimum <= maximum <= 1 on x and z: {self}")
 
 
+# Between the centre of a factory and any placed unit, or the edge of the map, in game units (elmos): a tier 1 factory
+# is ~100 elmos wide, and a unit created on it would be stuck.
+FACTORY_CLEARANCE = 110.0
+
+
+@dataclass
+class RandomBases:
+    """Where the teams start, drawn for each game: one base per team, anywhere on the map, at least ``minimum_distance``
+    apart; its factories at its centre, its units at random around them, within ``radius``. Every placement of the teams
+    comes out (side by side, one above the other, in diagonal, one in the middle...), for any number of teams; each team
+    has the same chances to get each place. Lengths in game units (elmos): the map must be a flat map of a known size
+    (flat_map_squares)."""
+
+    radius: float = 300.0
+    minimum_distance: float = 1000.0
+
+    def __post_init__(self) -> None:
+        if self.radius <= 2 * FACTORY_CLEARANCE:
+            raise ValueError(f"radius must leave room around the factories (over {2 * FACTORY_CLEARANCE:g}): {self.radius}")
+        if self.minimum_distance <= 0:
+            raise ValueError(f"minimum_distance must be positive: {self.minimum_distance}")
+
+
 @dataclass
 class TeamConfiguration:
     """One team: its faction, how it starts (and where), the alliance it belongs to, and its colour."""
@@ -62,8 +86,21 @@ class TeamConfiguration:
     # (red, green, blue) in [0, 255], set by the game extension's gadget. None: the game's own colour (its
     # AutoColorPicker, which can change from a game to the next).
     color: tuple[int, int, int] | None = None
+    # Factories placed with the units (production.py), the resources they spend, and how many units the team can have
+    # in a whole game, its placed units included and the dead ones too (None: no limit): then its factories stop.
+    factories: list[Factory] = field(default_factory=list)
+    income: Income | None = None
+    maximum_units: int | None = None
 
     def __post_init__(self) -> None:
+        if self.factories and self.units is None:
+            raise ValueError("factories come with placed units (units), not with a normal start")
+        if self.factories and self.income is None:
+            raise ValueError("factories need an income: without resources they build nothing")
+        if self.maximum_units is not None and self.maximum_units < sum(
+            count[1] if isinstance(count, tuple) else count for count in (self.units or {}).values()
+        ):
+            raise ValueError(f"maximum_units ({self.maximum_units}) is less than the units the team starts with")
         if not 0 <= self.spawn_depth <= 1:
             raise ValueError(f"spawn_depth must be in [0, 1], not {self.spawn_depth}")
         if self.color is not None and (len(self.color) != 3 or not all(0 <= value <= 255 for value in self.color)):
@@ -100,8 +137,16 @@ class ScenarioConfiguration:
     # The game ends when an alliance has lost its commanders (units.COMMANDERS, placed with its units): that alliance
     # loses, whatever it has left. False: an alliance loses when it has no unit left.
     commander_death_ends_game: bool = False
+    # Where the teams start, instead of their spawn_depth or spawn_zone: a base each, drawn for each game.
+    random_bases: RandomBases | None = None
 
     def __post_init__(self) -> None:
+        if any(team.factories for team in self.teams) and self.random_bases is None:
+            raise ValueError("factories need random_bases: they stand at the centre of their team's base")
+        if self.random_bases is not None and self.flat_map_squares is None:
+            raise ValueError("random_bases needs a flat map of a known size (flat_map_squares)")
+        if self.random_bases is not None and any(team.units is None for team in self.teams):
+            raise ValueError("random_bases needs placed units (units) in every team")
         if len(set(self.allyteams)) < 2:
             raise ValueError("a scenario requires at least 2 alliances")
         if not self.map_name:
@@ -134,6 +179,10 @@ class ScenarioConfiguration:
     def places_units(self) -> bool:
         """True when the teams start with placed units instead of a commander."""
         return self.teams[0].units is not None
+
+    def placed_units(self, team_index: int) -> int:
+        """Number of units a team starts with, its factories apart; the maximum when it is drawn for each game."""
+        return sum(maximum_count(count) for count in (self.teams[team_index].units or {}).values())
 
     def units_per_allyteam(self) -> list[int]:
         """Number of placed units of each alliance; the maximum when it is drawn for each game."""
@@ -171,12 +220,69 @@ def maximum_count(count: int | tuple[int, int]) -> int:
     return count[1] if isinstance(count, tuple) else count
 
 
+# Draws of the bases before giving up: far more than a possible placement needs.
+MAXIMUM_BASE_DRAWS = 10_000
+SQUARE_SIZE = 8  # elmos
+
+
+def base_centres(scenario: ScenarioConfiguration, random: np.random.Generator) -> np.ndarray:
+    """The centre of each team's base (RandomBases), in elmos: (number of teams, 2). All are drawn again until they are
+    far enough from each other, so that no team is favoured."""
+    bases, size = scenario.random_bases, _flat_map_size(scenario)
+    for _ in range(MAXIMUM_BASE_DRAWS):
+        centres = random.uniform(bases.radius, size - bases.radius, (len(scenario.teams), 2))
+        distances = np.linalg.norm(centres[:, None] - centres[None, :], axis=-1)
+        if (distances[np.triu_indices(len(centres), 1)] >= bases.minimum_distance).all():
+            return centres
+    raise ValueError(f"{len(scenario.teams)} bases {bases.minimum_distance:g} elmos apart do not fit on a map of {size}")
+
+
+def _flat_map_size(scenario: ScenarioConfiguration) -> np.ndarray:
+    return np.array(scenario.flat_map_squares, dtype=float) * SQUARE_SIZE
+
+
+def _base_spawns(scenario: ScenarioConfiguration, random: np.random.Generator) -> list[dict]:
+    """spawn_positions with random_bases: each team's units, then its factories. The factories stand in a row across
+    their exits (the gadget turns them towards the centre of the map along its main axis)."""
+    bases, size = scenario.random_bases, _flat_map_size(scenario)
+    spawns = []
+    for team_index, (team, centre) in enumerate(zip(scenario.teams, base_centres(scenario, random), strict=True)):
+        to_middle = np.abs(size / 2 - centre)
+        across = np.array([0.0, 1.0]) if to_middle[0] >= to_middle[1] else np.array([1.0, 0.0])
+        places = [
+            centre + across * 2 * FACTORY_CLEARANCE * (rank - (len(team.factories) - 1) / 2)
+            for rank in range(len(team.factories))
+        ]
+
+        def entry(unit: str, position: np.ndarray, team_index: int = team_index) -> dict:
+            x, z = (position / size).tolist()
+            return {"team": team_index, "unit": unit, "x": x, "z": z}
+
+        for name, count in (team.units or {}).items():
+            if isinstance(count, tuple):
+                count = int(random.integers(count[0], count[1] + 1))
+            for _ in range(count):
+                while True:  # uniform in the disc, off the factories
+                    offset = random.uniform(-bases.radius, bases.radius, 2)
+                    position = centre + offset
+                    if np.hypot(*offset) <= bases.radius and all(
+                        np.hypot(*(position - place)) >= FACTORY_CLEARANCE for place in places
+                    ):
+                        break
+                spawns.append(entry(name, position))
+        spawns += [entry(factory.unit, place) for factory, place in zip(team.factories, places, strict=True)]
+    return spawns
+
+
 def spawn_positions(scenario: ScenarioConfiguration, random: np.random.Generator) -> list[dict]:
-    """One spawn entry per placed unit, in team order: {"team", "unit", "x", "z"}.
+    """One spawn entry per placed unit, in team order: {"team", "unit", "x", "z"}; the factories of a team after its
+    units.
 
     Each unit is drawn uniformly at random in its team's spawn zone (ScenarioConfiguration.spawn_zone), and a number
     of units given as (minimum, maximum) uniformly in it, from ``random``: the same seed gives the same game.
     """
+    if scenario.random_bases is not None:
+        return _base_spawns(scenario, random)
     spawns = []
     for team_index, team in enumerate(scenario.teams):
         zone = scenario.spawn_zone(team_index)

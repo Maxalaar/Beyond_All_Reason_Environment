@@ -86,6 +86,25 @@ def team_color_mod_options(scenario: ScenarioConfiguration) -> dict[str, str]:
     return {"reinforcement_learning_team_colors": "/".join(colors)} if colors else {}
 
 
+def production_mod_options(game: GameConfiguration) -> dict[str, str]:
+    """The mod option that makes the gadget run the factories (production.py), a team after the other:
+    "<team>,<metal per second>,<energy per second>,<units its factories may build, or -1>,<fire state>,<move state>
+    |<factory>,<build speed>,<unit>,<unit>...|<factory>,...", separated by "/". The states are those of the units built, the same as
+    the placed units'."""
+    states = unit_states(game, (DEFAULT_STATE, DEFAULT_STATE))
+    entries = []
+    for index, team in enumerate(game.scenario.teams):
+        if not team.factories:
+            continue
+        placed = game.scenario.placed_units(index)
+        limit = -1 if team.maximum_units is None else team.maximum_units - placed
+        assert team.income is not None  # checked by TeamConfiguration
+        fields = [index, team.income.metal_per_second, team.income.energy_per_second, limit, *states[2 * index : 2 * index + 2]]
+        queues = [",".join((factory.unit, f"{factory.build_speed:g}", *factory.production.queue())) for factory in team.factories]
+        entries.append("|".join([",".join(f"{value:g}" for value in fields), *queues]))
+    return {"reinforcement_learning_production": "/".join(entries)} if entries else {}
+
+
 def team_name_mod_options(game: GameConfiguration) -> dict[str, str]:
     """The mod option that makes the gadget name the teams after their controllers: "<team>,<name>/...". A label
     that several teams share (Agent in self-play) is followed by the team's number, from 1."""
@@ -133,6 +152,7 @@ def game_mod_options(game: GameConfiguration, seed: int) -> dict[str, str]:
         **controller_mod_options(game),
         **unit_limit_mod_options(),
         **team_color_mod_options(scenario),
+        **production_mod_options(game),
         **team_name_mod_options(game),
     }
     if not scenario.places_units:

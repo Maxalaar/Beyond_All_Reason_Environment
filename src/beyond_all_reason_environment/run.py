@@ -148,7 +148,15 @@ def load_run_configuration(path: Path) -> RunConfiguration:
 DEFAULT_CONFIGURATION_FILE = REPOSITORY_ROOT / "configurations" / "runs" / "barb_versus_barb.py"
 # Fields that a command line option cannot replace: they stay in the configuration file. games_before_engine_restart
 # only concerns the reinforcement learning environment, not these runs.
-NOT_OVERRIDABLE_FIELDS = {"game", "engine", "graphics", "teams", "flat_map_squares", "games_before_engine_restart"}
+NOT_OVERRIDABLE_FIELDS = {
+    "game",
+    "engine",
+    "graphics",
+    "teams",
+    "flat_map_squares",
+    "random_bases",
+    "games_before_engine_restart",
+}
 # Where each overridable field lives, from the run down: its own fields, the scenario's, the engine's, the window's.
 OVERRIDABLE_CLASSES = {
     "run": RunConfiguration,
@@ -239,7 +247,7 @@ def save_configuration(version_directory: Path, configuration: RunConfiguration,
         "command_line": sys.argv[1:],
         "configuration": asdict(configuration),
     }
-    (version_directory / "configuration.json").write_text(json.dumps(content, indent=2))
+    (version_directory / "configuration.json").write_text(json.dumps(content, indent=2, default=str))
 
 
 def run_matches(

@@ -156,7 +156,7 @@ def _tidy_run_directory(run_directory: Path, keep_engine_files: bool) -> None:
     for path in run_directory.iterdir():
         if path.name in KEPT_FILE_NAMES:
             continue
-        if path.is_dir():
+        if path.is_dir() and not path.is_symlink():  # the frames of a video: a link
             shutil.rmtree(path)
         else:
             path.unlink()

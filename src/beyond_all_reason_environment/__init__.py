@@ -25,8 +25,9 @@ from .reinforcement_learning_environment_configuration import (
     ReinforcementLearningEnvironmentConfiguration,
     RewardWeights,
 )
+from .production import Factory, Income, Production, RepeatQueue
 from .run import RunConfiguration
-from .scenario import ScenarioConfiguration, SpawnZone, TeamConfiguration
+from .scenario import RandomBases, ScenarioConfiguration, SpawnZone, TeamConfiguration
 from .start_script import ArtificialIntelligencePlayer, MatchConfiguration
 
 
@@ -44,14 +45,19 @@ __all__ = [
     "Controller",
     "DoNothing",
     "EngineConfiguration",
+    "Factory",
     "GameConfiguration",
     "GraphicsConfiguration",
     "HoldAndFire",
+    "Income",
     "MatchConfiguration",
     "MatchResult",
     "ObservationConfiguration",
     "Passive",
+    "Production",
+    "RandomBases",
     "ReinforcementLearningEnvironmentConfiguration",
+    "RepeatQueue",
     "RewardWeights",
     "RunConfiguration",
     "ScenarioConfiguration",

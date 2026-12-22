@@ -101,6 +101,14 @@ local function placeScenario(spawnsText, spawnSeparator, statesText)
 		-- Team 0 faces east (toward increasing x), all others face west.
 		-- Units face the centre of the map: east on its western half, west on its eastern half.
 		local facing  = (x < Game.mapSizeX / 2) and "east" or "west"
+		local unitDef = UnitDefNames[name]
+		if unitDef and unitDef.isFactory then
+			-- Its exit towards the centre of the map, along the axis where it is the farthest: never the map's edge.
+			if math.abs(z - Game.mapSizeZ / 2) > math.abs(x - Game.mapSizeX / 2) then
+				facing = (z < Game.mapSizeZ / 2) and "south" or "north"
+			end
+			x, y, z = Spring.Pos2BuildPos(unitDef.id, x, y, z)
+		end
 		local uid     = Spring.CreateUnit(name, x, y, z, facing, teamID)
 		if uid then
 			-- states array is 1-indexed in Lua; team t uses indices 2*t+1 and 2*t+2.
@@ -142,12 +150,16 @@ end
 
 -- AttackNearest: every intervalFrames, each unit attacks the nearest enemy it sees, or moves towards the nearest
 -- enemy while fighting (attack-move) when it sees none.
-local function attackNearest(teamID, frame, intervalFrames)
+-- keepCommanderBack (1): the commander gets no order.
+local function attackNearest(teamID, frame, intervalFrames, keepCommanderBack)
 	if frame % intervalFrames ~= 0 then
 		return
 	end
 	for _, unitID in ipairs(Spring.GetTeamUnits(teamID)) do
-		if not Spring.GetUnitIsDead(unitID) then
+		-- Not the factories (an order there goes to the units they build), nor a unit still being built.
+		if not Spring.GetUnitIsDead(unitID) and not Spring.GetUnitIsBeingBuilt(unitID)
+			and not UnitDefs[Spring.GetUnitDefID(unitID)].isImmobile
+			and not (keepCommanderBack == 1 and UnitDefs[Spring.GetUnitDefID(unitID)].customParams.iscommander) then
 			local enemyID = Spring.GetUnitNearestEnemy(unitID, 1.0e9, true)
 			if enemyID then
 				local commandID, _, _, targetID = Spring.GetUnitCurrentCommand(unitID)
