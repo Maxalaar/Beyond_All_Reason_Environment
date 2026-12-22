@@ -15,7 +15,8 @@
 --         gadget gives them all). "attack" targets the enemy of the unit's allyteam nearest to (x, z) within the
 --         snap radius, otherwise it is ignored. Returns "".
 --      "rl_commands|<first index>"
---         Current order of every unit, "<unit>,<command>,<target x>,<target z>;..." (empty target: none), from
+--         Current order of every unit, "<unit>,<command>,<target x>,<target z>;..." (empty target: none; a unit still
+--         being built, by a factory: the command "being_built"), from
 --         the first index on; responses are capped near 9 kB (the engine's limit is 10240 bytes), so the answer starts
 --         with the next index to ask for, or -1 when complete: "<next index>|<entries>".
 --
@@ -84,6 +85,9 @@ local function placeScenario(spawnsText, spawnSeparator, statesText)
 	-- states: 2*N values — fire and move state for team 0, 1, …, N-1
 	local states = split(statesText or "", ",")
 
+	if GG.ReinforcementLearningProduction then
+		GG.ReinforcementLearningProduction.reset()
+	end
 	local previousUnits = Spring.GetAllUnits()
 	for featureID in pairs(episodeFeatures) do
 		if Spring.ValidFeatureID(featureID) then
@@ -150,8 +154,8 @@ end
 
 -- AttackNearest: every intervalFrames, each unit attacks the nearest enemy it sees, or moves towards the nearest
 -- enemy while fighting (attack-move) when it sees none.
--- keepCommanderBack (1): the commander gets no order.
-local function attackNearest(teamID, frame, intervalFrames, keepCommanderBack)
+-- moveCommander (1 or 0): with 0, the commander gets no order.
+local function attackNearest(teamID, frame, intervalFrames, moveCommander)
 	if frame % intervalFrames ~= 0 then
 		return
 	end
@@ -159,7 +163,7 @@ local function attackNearest(teamID, frame, intervalFrames, keepCommanderBack)
 		-- Not the factories (an order there goes to the units they build), nor a unit still being built.
 		if not Spring.GetUnitIsDead(unitID) and not Spring.GetUnitIsBeingBuilt(unitID)
 			and not UnitDefs[Spring.GetUnitDefID(unitID)].isImmobile
-			and not (keepCommanderBack == 1 and UnitDefs[Spring.GetUnitDefID(unitID)].customParams.iscommander) then
+			and not (moveCommander == 0 and UnitDefs[Spring.GetUnitDefID(unitID)].customParams.iscommander) then
 			local enemyID = Spring.GetUnitNearestEnemy(unitID, 1.0e9, true)
 			if enemyID then
 				local commandID, _, _, targetID = Spring.GetUnitCurrentCommand(unitID)
@@ -282,7 +286,9 @@ local function currentCommands(message)
 		local unitID = units[index]
 		local commandID, _, _, p1, p2, p3 = Spring.GetUnitCurrentCommand(unitID)
 		local name, tx, tz = "none", "", ""
-		if commandID then
+		if Spring.GetUnitIsBeingBuilt(unitID) then
+			name = "being_built"
+		elseif commandID then
 			name = COMMAND_NAMES[commandID] or "other"
 			if p3 then
 				tx, tz = string.format("%.6f", p1 / Game.mapSizeX), string.format("%.6f", p3 / Game.mapSizeZ)

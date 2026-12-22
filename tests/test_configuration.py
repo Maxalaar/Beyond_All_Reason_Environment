@@ -119,7 +119,7 @@ def test_a_scenario_with_placed_units_is_set_up_by_the_game_extension():
     assert [player.display_name for player in match.players] == ["AttackNearest", "Passive"]
     assert match.game_version == extension_game_name()
     assert match.extra_mod_options["deathmode"] == "killall"
-    assert match.extra_mod_options["reinforcement_learning_controllers"] == "0,attack_nearest,30"
+    assert match.extra_mod_options["reinforcement_learning_controllers"] == "0,attack_nearest,30,1"
     spawns, states = match.extra_mod_options["reinforcement_learning_scenario"].split("|")
     # AttackNearest fires at will and manoeuvres; the Passive Pawn holds fire and position.
     assert spawns.count("/") == 1 and states == "2,1,0,0"

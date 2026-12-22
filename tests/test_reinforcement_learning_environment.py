@@ -284,7 +284,7 @@ def test_controllers_give_states_scripts_and_players():
     game = GameConfiguration(one_versus_one, controllers=[Agent(), AttackNearest(interval_seconds=0.5)])
     # Agent states come from ActionConfiguration; AttackNearest fires at will and manoeuvres.
     assert unit_states(game, (2, 1)) == [2, 1, 2, 1]
-    assert controller_mod_options(game) == {"reinforcement_learning_controllers": "1,attack_nearest,15"}
+    assert controller_mod_options(game) == {"reinforcement_learning_controllers": "1,attack_nearest,15,1"}
     assert controller_mod_options(GameConfiguration(one_versus_one, [Agent(), Passive()])) == {}
     players = game.players()
     assert [(player.short_name, player.display_name) for player in players] == [

@@ -1,5 +1,5 @@
-"""Configuration of the reinforcement learning environment (ReinforcementLearningEnvironment: unit fights, no
-production or resource gathering for now).
+"""Configuration of the reinforcement learning environment (ReinforcementLearningEnvironment: unit fights; the
+factories and the income are the scenario's, the agents play the units they build).
 
 A ReinforcementLearningEnvironmentConfiguration is made of separate parts, each answering one question:
 
@@ -37,7 +37,7 @@ OBSERVATION_VERSIONS = (1, 2, 3)
 class ObservationConfiguration:
     """What each agent sees. Entity lists take the nearest entities, up to these counts (padded and masked).
 
-    A count left to None takes every unit the game can have in that list (resolved by
+    A count left to None takes every unit, or building, the game can have in that list (resolved by
     ReinforcementLearningEnvironmentConfiguration).
     """
 
@@ -51,13 +51,13 @@ class ObservationConfiguration:
     # combined in versions 1 and 2, each enemy alliance in its own lists in version 3.
     maximum_ally_units: int | None = None
     maximum_enemy_units: int | None = None
-    maximum_ally_buildings: int = 0
-    maximum_enemy_buildings: int = 0
+    maximum_ally_buildings: int | None = None
+    maximum_enemy_buildings: int | None = None
     # Weapon slots per entity (up to this many weapon tokens, padded).
     maximum_weapons_per_unit: int = 4
     # Critic observation: budgets per enemy alliance (distinct from the combined actor budgets above).
     maximum_units_per_enemy_allyteam: int | None = None
-    maximum_buildings_per_enemy_allyteam: int = 0
+    maximum_buildings_per_enemy_allyteam: int | None = None
     # Version 3: slots for enemy alliances, in the actor's and the critic's observations (those of no alliance stay
     # empty, so that one network plays games of different numbers of alliances). None: the game's.
     maximum_enemy_alliances: int | None = None
@@ -74,8 +74,9 @@ class ObservationConfiguration:
             raise ValueError("terrain_resolution dimensions must be at least 1")
 
     def resolved(self, game: GameConfiguration) -> "ObservationConfiguration":
-        """A copy where every None count is replaced by the number of units the game can have there."""
+        """A copy where every None count is replaced by the number of units, or buildings, the game can have there."""
         counts = game.scenario.units_per_allyteam()
+        buildings = game.scenario.buildings_per_allyteam()
         # The largest list any agent can see: over the alliances that have agents.
         agent_allyteams = {game.scenario.allyteams[team] for team in game.agent_teams}
 
@@ -87,14 +88,19 @@ class ObservationConfiguration:
             raise ValueError(
                 f"maximum_enemy_alliances ({self.maximum_enemy_alliances}) is less than the game's {enemy_alliances}"
             )
-        if self.version >= 3:  # one list per enemy alliance: the largest enemy alliance
-            enemy_units = max(counts[b] for a in agent_allyteams for b in range(len(counts)) if b != a)
-        else:  # every enemy alliance in one list
-            enemy_units = max(sum(counts) - counts[a] for a in agent_allyteams)
+
+        def enemies(numbers: list[int]) -> int:
+            if self.version >= 3:  # one list per enemy alliance: the largest enemy alliance
+                return max(numbers[b] for a in agent_allyteams for b in range(len(numbers)) if b != a)
+            return max(sum(numbers) - numbers[a] for a in agent_allyteams)  # every enemy alliance in one list
+
         return replace(
             self,
             maximum_ally_units=chosen(self.maximum_ally_units, max(counts[a] for a in agent_allyteams) - 1),
-            maximum_enemy_units=chosen(self.maximum_enemy_units, enemy_units),
+            maximum_enemy_units=chosen(self.maximum_enemy_units, enemies(counts)),
+            maximum_ally_buildings=chosen(self.maximum_ally_buildings, max(buildings[a] for a in agent_allyteams)),
+            maximum_enemy_buildings=chosen(self.maximum_enemy_buildings, enemies(buildings)),
+            maximum_buildings_per_enemy_allyteam=chosen(self.maximum_buildings_per_enemy_allyteam, max(buildings)),
             maximum_units_per_enemy_allyteam=chosen(self.maximum_units_per_enemy_allyteam, max(counts)),
             maximum_enemy_alliances=chosen(self.maximum_enemy_alliances, enemy_alliances),
         )
@@ -166,9 +172,14 @@ class ReinforcementLearningEnvironmentConfiguration:
                 "the environment needs scenario.full_vision: the engine drops attack orders on units the team does "
                 "not see"
             )
-        if any(team.factories for team in scenario.teams):
-            raise ValueError("the environment does not follow units built during the game yet: no factories")
         for team in scenario.teams:
+            if team.factories and team.maximum_units is None:
+                raise ValueError("the environment needs maximum_units with factories: the number of agents is fixed")
+            if team.factories and not scenario.commander_death_ends_game:
+                raise ValueError(
+                    "the environment needs commander_death_ends_game with factories: a side whose units are all dead "
+                    "is not defeated while its factories build others"
+                )
             if not isinstance(team.side, str):
                 raise ValueError(f"the environment needs one faction per team, not {team.side!r}")
         for team_index in self.game.agent_teams:

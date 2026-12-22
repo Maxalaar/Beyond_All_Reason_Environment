@@ -81,8 +81,9 @@ class AttackNearest(Controller):
     nearest enemy while fighting (attack-move) when it sees none."""
 
     interval_seconds: float = 1.0
-    # The commander gets no order: it stays where it starts, and fires at what comes near.
-    keep_commander_back: bool = False
+    # Whether the commander attacks like the other units. False: it gets no order, stays where it starts, and fires at
+    # what comes near.
+    move_commander: bool = True
 
     def __post_init__(self) -> None:
         if self.interval_frames < 1:
@@ -96,7 +97,7 @@ class AttackNearest(Controller):
         return (FIRE_AT_WILL, MANOEUVRE)
 
     def gadget_script(self) -> str | None:
-        return f"attack_nearest,{self.interval_frames}" + (",1" if self.keep_commander_back else "")
+        return f"attack_nearest,{self.interval_frames},{int(self.move_commander)}"
 
 
 @dataclass(frozen=True)

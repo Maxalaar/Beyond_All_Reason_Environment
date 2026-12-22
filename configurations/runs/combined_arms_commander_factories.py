@@ -13,7 +13,7 @@ configuration = RunConfiguration(
     name="combined_arms_commander_factories",
     game=GameConfiguration(
         combined_arms_commander_factories,
-        controllers=[AttackNearest(keep_commander_back=True), AttackNearest(keep_commander_back=True)],
+        controllers=[AttackNearest(move_commander=False), AttackNearest(move_commander=False)],
     ),
     matches=4,
     parallel=4,

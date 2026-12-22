@@ -124,9 +124,12 @@ so the environment must match its interface (to confirm).
   it sets the pace, the factories building 5 times faster than the game's), maximum_units (in a whole game);
   ScenarioConfiguration.random_bases draws one base per team (any placement, any number of teams). The gadget
   reinforcement_learning_production.lua runs them. Pawns come from the Bot Lab, Stouts and Shellshockers from the
-  Vehicle Plant. The environment refuses them until agents can appear during a game (next step: a unit out of a factory
-  takes the next free agent of its team, never one already used).
-  AttackNearest(keep_commander_back=True): otherwise it sends its commander to the front and games last ~40 s.
+  Vehicle Plant. 
+  In the environment (2026-12-22), a unit out of a factory takes the next agent of its team never used in the episode
+  (maximum_units + SPARE_AGENTS agents per team); beyond them, a unit is played by none, without an error (the user's
+  choice: maximum_units only limits the factories). A captured unit changes agent (never seen in ~500 games). A unit
+  that was dying at a reset stays listed for a few seconds: ignored (_leftovers), it took an agent before.
+  AttackNearest(move_commander=False) (True by default): otherwise it sends its commander to the front and games last ~40 s.
   No starting army, bases at least 1300 elmos apart (the user's choice): AttackNearest against itself, 120 games:
   60-58, 2 timeouts, 4.2 minutes on average, ~92 units per side.
 - Teams and alliances (agreed 2026-10-18): TeamConfiguration.allyteam groups teams (None = alone);

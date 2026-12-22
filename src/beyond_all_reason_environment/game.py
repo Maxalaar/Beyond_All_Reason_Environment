@@ -86,12 +86,14 @@ def team_color_mod_options(scenario: ScenarioConfiguration) -> dict[str, str]:
     return {"reinforcement_learning_team_colors": "/".join(colors)} if colors else {}
 
 
-def production_mod_options(game: GameConfiguration) -> dict[str, str]:
+def production_mod_options(
+    game: GameConfiguration, agent_states: tuple[int, int] = (DEFAULT_STATE, DEFAULT_STATE)
+) -> dict[str, str]:
     """The mod option that makes the gadget run the factories (production.py), a team after the other:
     "<team>,<metal per second>,<energy per second>,<units its factories may build, or -1>,<fire state>,<move state>
-    |<factory>,<build speed>,<unit>,<unit>...|<factory>,...", separated by "/". The states are those of the units built, the same as
-    the placed units'."""
-    states = unit_states(game, (DEFAULT_STATE, DEFAULT_STATE))
+    |<factory>,<build speed>,<unit>,<unit>...|<factory>,...", separated by "/". The states are those of the units
+    built, the same as the placed units' (``agent_states``: the agents')."""
+    states = unit_states(game, agent_states)
     entries = []
     for index, team in enumerate(game.scenario.teams):
         if not team.factories:
@@ -99,8 +101,12 @@ def production_mod_options(game: GameConfiguration) -> dict[str, str]:
         placed = game.scenario.placed_units(index)
         limit = -1 if team.maximum_units is None else team.maximum_units - placed
         assert team.income is not None  # checked by TeamConfiguration
-        fields = [index, team.income.metal_per_second, team.income.energy_per_second, limit, *states[2 * index : 2 * index + 2]]
-        queues = [",".join((factory.unit, f"{factory.build_speed:g}", *factory.production.queue())) for factory in team.factories]
+        income = (team.income.metal_per_second, team.income.energy_per_second)
+        fields = [index, *income, limit, *states[2 * index : 2 * index + 2]]
+        queues = [
+            ",".join((factory.unit, f"{factory.build_speed:g}", *factory.production.queue()))
+            for factory in team.factories
+        ]
         entries.append("|".join([",".join(f"{value:g}" for value in fields), *queues]))
     return {"reinforcement_learning_production": "/".join(entries)} if entries else {}
 

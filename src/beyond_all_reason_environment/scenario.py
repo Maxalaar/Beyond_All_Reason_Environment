@@ -185,10 +185,25 @@ class ScenarioConfiguration:
         return sum(maximum_count(count) for count in (self.teams[team_index].units or {}).values())
 
     def units_per_allyteam(self) -> list[int]:
-        """Number of placed units of each alliance; the maximum when it is drawn for each game."""
+        """Number of units each alliance can have, buildings apart: those placed (the maximum when it is drawn for each
+        game), or maximum_units for a team whose factories build others."""
+        counts = [0] * self.number_of_allyteams
+        for index, allyteam in enumerate(self.allyteams):
+            counts[allyteam] += self.maximum_team_units(index)
+        return counts
+
+    def maximum_team_units(self, team_index: int) -> int:
+        """Number of units a team can have in a whole game, the dead ones too, its factories apart."""
+        team = self.teams[team_index]
+        if team.factories and team.maximum_units is not None:
+            return team.maximum_units
+        return self.placed_units(team_index)
+
+    def buildings_per_allyteam(self) -> list[int]:
+        """Number of buildings of each alliance: its factories."""
         counts = [0] * self.number_of_allyteams
         for team, allyteam in zip(self.teams, self.allyteams, strict=True):
-            counts[allyteam] += sum(maximum_count(count) for count in (team.units or {}).values())
+            counts[allyteam] += len(team.factories)
         return counts
 
     def spawn_zone(self, team_index: int) -> SpawnZone:

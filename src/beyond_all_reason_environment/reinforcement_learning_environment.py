@@ -4,8 +4,15 @@ by Agent().
 Several agent teams make self-play; allies may be scripted teams. Everything an agent receives is seen from its own
 alliance: allies, enemies, alliance numbers (0 for its own), visibility and reward.
 
-The game is divided into three dimensions: resource gathering, production, and combat. This environment
-covers combat only for now — placed units, no commanders, no factories, no resource collection.
+The game is divided into three dimensions: resource gathering, production, and combat. The agents play the combat only:
+the income and the factories are the scenario's (production.py).
+
+Units built during the game: each team has maximum_units agents and SPARE_AGENTS more, those of the units placed first.
+A unit that leaves a factory takes the next agent never used in the episode: the agent appears at that step, with its
+first observation and no reward. An agent whose unit is dead does not come back, one never born is never reported. A
+unit being built is not seen, and the factories are buildings of the observation, played by no agent.
+A unit captured is lost for its agent, as if it had died, and takes a new agent in its new team; a unit for which no
+agent is left is played by none.
 
 The interface follows PettingZoo's parallel API (reset, step, close, one dictionary entry per agent) without
 depending on it, so any reinforcement learning library can wrap it.
@@ -132,6 +139,7 @@ from .controllers import DoNothing
 from .game import (
     controller_mod_options,
     no_commander_mod_options,
+    production_mod_options,
     unit_limit_mod_options,
     team_color_mod_options,
     team_name_mod_options,
@@ -152,6 +160,11 @@ from .units import COMMANDERS
 CONNECTION_TIMEOUT_SECONDS = 300
 # close(): how long the engine is given to end after a "quit" before it is killed.
 QUIT_DELAY_SECONDS = 2
+
+# Agents of a team with factories beyond its maximum_units, which only limits its factories: for the units it captures.
+SPARE_AGENTS = 20
+# In the place of its unit's number, for an agent that lost its unit: the number of no unit.
+NO_UNIT = -1
 
 COMMAND_STATES = ("none", "move", "fight", "attack", "stop", "other")
 
@@ -895,11 +908,11 @@ def team_reward(
     weights = configuration.rewards
     scenario = configuration.game.scenario
     enemy_teams = {u["team"] for u in [*before.values(), *after.values()]} - ally_teams
-    enemies_before = sum(u["team"] not in ally_teams for u in before.values())
-    enemies_after = sum(u["team"] not in ally_teams for u in after.values())
+    # Not the difference of the numbers of enemies: factories build others.
+    killed = sum(unit["team"] not in ally_teams and identifier not in after for identifier, unit in before.items())
     reward = weights.damage_dealt * health_lost(False) / max(initial_enemy_health, 1e-9)
     reward -= weights.damage_received * health_lost(True) / max(initial_ally_health, 1e-9)
-    reward += weights.kill * (enemies_before - enemies_after) / max(initial_enemies, 1)
+    reward += weights.kill * killed / max(initial_enemies, 1)
     enemies_defeated_before = side_defeated(list(before.values()), enemy_teams, scenario)
     enemies_defeated = side_defeated(list(after.values()), enemy_teams, scenario)
     allies_defeated_before = side_defeated(list(before.values()), ally_teams, scenario)
@@ -924,6 +937,8 @@ def merge_commands(raw: dict) -> None:
     for unit in raw["units"]:
         command, x, z = orders.get(unit["id"], ("none", None, None))
         unit.update(command=command, target_x=x, target_z=z)
+    # Not seen before they leave the factory: the observation has no feature to tell them from a damaged unit.
+    raw["units"] = [unit for unit in raw["units"] if unit["command"] != "being_built"]
 
 
 def visibility(
@@ -965,15 +980,28 @@ class ReinforcementLearningEnvironment:
         self._reader = None
         game = self.configuration.game
         scenario = game.scenario
-        # One agent per unit of every team the agents play: "team<t>_unit_<k>".
+        # One agent per unit of every team the agents play, "team<t>_unit_<k>": the units placed, then those built.
         self.possible_agents: list[str] = []
-        self.agent_unit_names: list[str] = []
         self.agent_teams: list[int] = []
+        # The unit of each agent (its name in the game); of an episode, for the agents of the units built.
+        self._placed_unit_names: dict[str, str] = {}
         for team_index in game.agent_teams:
             names = [name for name, count in (scenario.teams[team_index].units or {}).items() for _ in range(count)]
-            self.possible_agents += [f"team{team_index}_unit_{rank}" for rank in range(len(names))]
-            self.agent_unit_names += names
-            self.agent_teams += [team_index] * len(names)
+            number = scenario.maximum_team_units(team_index)
+            if scenario.teams[team_index].factories:
+                number += SPARE_AGENTS
+            agents = [f"team{team_index}_unit_{rank}" for rank in range(number)]
+            self.possible_agents += agents
+            self._placed_unit_names.update(zip(agents, names))  # noqa: B905  (the others are not born)
+            self.agent_teams += [team_index] * len(agents)
+        self._agent_unit_names = dict(self._placed_unit_names)
+        self._team_of = dict(zip(self.possible_agents, self.agent_teams, strict=True))
+        # The teams of agents with factories -> the names of their factories.
+        self._factories = {
+            team: {factory.unit for factory in scenario.teams[team].factories}
+            for team in game.agent_teams
+            if scenario.teams[team].factories
+        }
         self._allyteams = scenario.allyteams
 
         # The observation of each team of agents (ReinforcementLearningEnvironmentConfiguration.team_observation).
@@ -994,12 +1022,13 @@ class ReinforcementLearningEnvironment:
         self._episode = -1
         self._games_on_this_engine = 0
         self._agent_unit_ids: dict[str, int] = {}
+        self._leftovers: set[int] = set()  # units of the previous episode still listed
         self._previous: dict | None = None
         # Alliance -> (initial enemy health, initial ally health, initial number of enemies).
         self._initial: dict[int, tuple[float, float, int]] = {}
 
     def observation_space(self, agent: str) -> spaces.Dict:
-        return self._observation_spaces[self.agent_teams[self.possible_agents.index(agent)]]
+        return self._observation_spaces[self._team_of[agent]]
 
     def action_space(self, agent: str) -> spaces.Dict:
         return self._action_space
@@ -1008,7 +1037,7 @@ class ReinforcementLearningEnvironment:
         return {team for team, other in enumerate(self._allyteams) if other == allyteam}
 
     def _allyteam_of(self, agent: str) -> int:
-        return self._allyteams[self.agent_teams[self.possible_agents.index(agent)]]
+        return self._allyteams[self._team_of[agent]]
 
     # --- Engine connection --------------------------------------------------------------------------------------
 
@@ -1109,6 +1138,10 @@ class ReinforcementLearningEnvironment:
                 "deathmode": "neverend",
                 "reinforcement_learning_full_vision": "1" if configuration.game.scenario.full_vision else "0",
                 **controller_mod_options(configuration.game),
+                **production_mod_options(
+                    configuration.game,
+                    (configuration.action.agent_fire_state, configuration.action.agent_move_state),
+                ),
                 **team_color_mod_options(configuration.game.scenario),
                 **team_name_mod_options(configuration.game),
                 **no_commander_mod_options(),
@@ -1158,25 +1191,26 @@ class ReinforcementLearningEnvironment:
             )
             for allyteam in {self._allyteams[team] for team in self.agent_teams}
         }
-        indices = [index for index, agent in enumerate(self.possible_agents) if agent in agents]
+        asked = set(agents)
+        agents = [agent for agent in self.possible_agents if agent in asked]
         encoded = encode_observations(
             raw,
             [
                 (
-                    self._agent_unit_ids[self.possible_agents[index]],
-                    self.agent_unit_names[index],
-                    self._team_observations[self.agent_teams[index]],
+                    self._agent_unit_ids[agent],
+                    self._agent_unit_names[agent],
+                    self._team_observations[self._team_of[agent]],
                 )
-                for index in indices
+                for agent in agents
             ],
             self.configuration,
             self._map_size,
             self._allyteams,
         )
         observations = {}
-        for index, observation in zip(indices, encoded, strict=True):
-            observation["terrain"] = terrains[self._allyteams[self.agent_teams[index]]]
-            observations[self.possible_agents[index]] = observation
+        for agent, observation in zip(agents, encoded, strict=True):
+            observation["terrain"] = terrains[self._allyteam_of(agent)]
+            observations[agent] = observation
         return observations
 
     def _information(self, raw: dict, allyteam: int) -> dict:
@@ -1219,15 +1253,18 @@ class ReinforcementLearningEnvironment:
             raise RuntimeError(
                 f"The reset created {created} of {len(spawns)} units, see {self.run_directory / 'engine_output.log'}"
             )
-        # Units removed by the reset (the commanders, the previous episode) are still listed for one frame.
-        raw["units"] = [u for u in raw["units"] if u["id"] in set(spawned)]
-        # Spawns come in team order, units in the order of their team: the same order as the agents.
+        # Units removed by the reset (the commanders, the previous episode) are still listed for one frame, and those that
+        # were dying for a few seconds.
+        self._leftovers = {u["id"] for u in raw["units"]} - set(spawned)
+        raw["units"] = [u for u in raw["units"] if u["id"] not in self._leftovers]
+        # Spawns come in team order, units in the order of their team, its factories last: the order of the agents.
         unit_ids_by_team: dict[int, list[int]] = {}
         for spawn, unit_id in zip(spawns, spawned, strict=True):
             unit_ids_by_team.setdefault(spawn["team"], []).append(unit_id)
         self._agent_unit_ids = {}
-        for agent, team in zip(self.possible_agents, self.agent_teams, strict=True):
-            self._agent_unit_ids[agent] = unit_ids_by_team[team][int(agent.rsplit("_", 1)[1])]
+        self._agent_unit_names = dict(self._placed_unit_names)
+        for agent in self._placed_unit_names:
+            self._agent_unit_ids[agent] = unit_ids_by_team[self._team_of[agent]][int(agent.rsplit("_", 1)[1])]
         self._initial = {}
         for allyteam in {self._allyteams[team] for team in self.agent_teams}:
             allies = self._teams_of(allyteam)
@@ -1239,13 +1276,33 @@ class ReinforcementLearningEnvironment:
                 len(enemies),
             )
         self._previous = raw
-        self.agents = list(self.possible_agents)
+        self.agents = list(self._agent_unit_ids)
         infos = {agent: self._information(raw, self._allyteam_of(agent)) for agent in self.agents}
         return self._observations(raw, self.agents), infos
 
+    def _born(self, raw: dict) -> list[str]:
+        """The agents of the units that left the factories, or were captured, since the last decision: the next ones never
+        used in the episode, in the order of the unit numbers."""
+        if not self._factories:
+            return []
+        known = set(self._agent_unit_ids.values())
+        born = []
+        for unit in sorted(raw["units"], key=lambda unit: unit["id"]):
+            team = unit["team"]
+            if unit["id"] in known or team not in self._factories or unit["unit"] in self._factories[team]:
+                continue
+            rank = sum(self._team_of[agent] == team for agent in self._agent_unit_ids)
+            agent = f"team{team}_unit_{rank}"
+            if agent not in self._team_of:
+                continue  # no agent left
+            self._agent_unit_ids[agent] = unit["id"]
+            self._agent_unit_names[agent] = unit["unit"]
+            born.append(agent)
+        return born
+
     def step(self, actions: dict[str, dict]):
-        """One decision. An alliance wins or loses together: every agent of possible_agents has its alliance's reward
-        at every step, also once its unit is dead. A dead unit leaves ``agents`` and has no observation, so no action,
+        """One decision. An alliance wins or loses together: every agent born before this step has its alliance's
+        reward at every step, also once its unit is dead. A dead unit leaves ``agents`` and has no observation, so no action,
         but it is neither terminated nor truncated before the end of the episode, whose last step gives every agent
         its observation, reward and end. A multi-agent library thus adds what a dead agent earned to its last action.
         """
@@ -1258,13 +1315,16 @@ class ReinforcementLearningEnvironment:
                 continue
             command = COMMANDS[int(action["command"])]
             if command == "continue" or command not in self.configuration.action.allowed_commands(
-                self.agent_unit_names[self.possible_agents.index(agent)]
+                self._agent_unit_names[agent]
             ):
                 continue
             x, z = np.clip(np.asarray(action["target"], dtype=float), 0.0, 1.0)
             orders.append(f"{self._agent_unit_ids[agent]},{command},{x:.6f},{z:.6f}")
         self._send({"type": "actions", "orders": ";".join(orders)})
         raw = self._receive_observation()
+        # Until each is gone: its number may then come back, on a unit of this episode.
+        self._leftovers &= {u["id"] for u in raw["units"]}
+        raw["units"] = [u for u in raw["units"] if u["id"] not in self._leftovers]
 
         assert self._previous is not None
         rewards_by_allyteam = {
@@ -1274,23 +1334,31 @@ class ReinforcementLearningEnvironment:
             for allyteam, initial in self._initial.items()
         }
         self._previous = raw
-        alive_units = {u["id"] for u in raw["units"]}
+        unit_teams = {u["id"]: u["team"] for u in raw["units"]}
         # The episode ends when one alliance at most is not defeated (no unit left, or no commander).
         scenario = self.configuration.game.scenario
         alliances = set(self._allyteams)
         episode_over = sum(not side_defeated(raw["units"], self._teams_of(a), scenario) for a in alliances) <= 1
         time_over = raw["episode_frame"] >= self.configuration.game.scenario.maximum_game_frames
 
-        still_playing = [agent for agent in self.agents if self._agent_unit_ids[agent] in alive_units]
+        still_playing = []
+        for agent in self.agents:
+            if unit_teams.get(self._agent_unit_ids[agent]) == self._team_of[agent]:
+                still_playing.append(agent)
+            else:  # dead or captured; its number may come back, on another unit or in its team
+                self._agent_unit_ids[agent] = NO_UNIT
         # No agent left to decide also ends it, even if scripted alliances could fight on.
         terminated = episode_over or not still_playing
         over = terminated or time_over
-        reporting = self.possible_agents if over else still_playing
+        # The agents already there, dead or not: one born now has no reward, and is not born when the episode ends.
+        present = list(self._agent_unit_ids)
+        playing = [] if over else still_playing + self._born(raw)
+        reporting = present if over else playing
 
         observations = self._observations(raw, reporting)
-        rewards = {agent: rewards_by_allyteam[self._allyteam_of(agent)] for agent in self.possible_agents}
-        terminations = dict.fromkeys(self.possible_agents, terminated)
-        truncations = dict.fromkeys(self.possible_agents, time_over and not terminated)
+        rewards = {agent: rewards_by_allyteam[self._allyteam_of(agent)] for agent in present}
+        terminations = dict.fromkeys(present, terminated)
+        truncations = dict.fromkeys(present, time_over and not terminated)
         infos = {agent: self._information(raw, self._allyteam_of(agent)) for agent in reporting}
-        self.agents = [] if over else still_playing
+        self.agents = playing
         return observations, rewards, terminations, truncations, infos

@@ -22,7 +22,8 @@ local FRAMES_PER_SECOND = 30
 -- What a team can keep in store, in seconds of its income: an income the factories cannot spend is lost beyond it.
 local STORAGE_SECONDS = 30
 
-local teams = {}         -- team -> { metal, energy, limit, fireState, moveState, queues = { factory unitDefID -> { unitDefID, ..., buildSpeed } }, built, allowed = { factory unitID -> true } }
+local teams = {}         -- team -> { metal, energy, limit, fireState, moveState, queues = { factory unitDefID -> { unitDefID, ..., buildSpeed } }, built, allowed = { factory unitID -> true },
+--          empty (its store is to be emptied) }
 local newFactories = {}  -- factory unitID -> true: placed, their queue not given yet
 
 local function split(text, separator)
@@ -48,7 +49,7 @@ function gadget:Initialize()
 		local team = {
 			metal = tonumber(values[2]), energy = tonumber(values[3]), limit = tonumber(values[4]),
 			fireState = tonumber(values[5]), moveState = tonumber(values[6]),
-			queues = {}, built = 0, allowed = {},
+			queues = {}, built = 0, allowed = {}, empty = true,
 		}
 		for index = 2, #fields do
 			local names = split(fields[index], ",")
@@ -65,6 +66,17 @@ function gadget:Initialize()
 		gadgetHandler:RemoveGadget(self)
 	end
 end
+
+-- A new episode (reinforcement_learning_scenario.lua, before it places the new factories): nothing built, nothing in
+-- store. The factories of before are destroyed with their queues.
+GG.ReinforcementLearningProduction = {
+	reset = function()
+		newFactories = {}
+		for _, team in pairs(teams) do
+			team.built, team.allowed, team.empty = 0, {}, true
+		end
+	end,
+}
 
 -- The store: empty at the start of the game, whatever the game gives, then capped.
 local function setStore(teamID, team, empty)
@@ -90,11 +102,13 @@ function gadget:GameFrame(frame)
 			end
 		end
 	end
-	if frame == 1 then
-		for teamID, team in pairs(teams) do
+	for teamID, team in pairs(teams) do
+		if team.empty then
 			setStore(teamID, team, true)
+			team.empty = false
 		end
-	elseif frame % FRAMES_PER_SECOND == 0 then
+	end
+	if frame % FRAMES_PER_SECOND == 0 then
 		for teamID, team in pairs(teams) do
 			setStore(teamID, team, false)
 			Spring.AddTeamResource(teamID, "metal", team.metal)

@@ -61,7 +61,7 @@ ScenarioConfiguration ──► GameConfiguration ──┬──► RunConfigur
 | `DoNothing()` | its units keep their default states and receive no order |
 | `Passive()` | does not move, does not shoot |
 | `HoldAndFire()` | does not move, shoots what comes in range |
-| `AttackNearest(interval_seconds=1.0)` | every interval, each unit attacks the nearest enemy (scripted in the game extension's gadget, no Python) |
+| `AttackNearest(interval_seconds=1.0, move_commander=True)` | every interval, each unit attacks the nearest enemy (scripted in the game extension's gadget, no Python); `move_commander=False`: the commander stays where it starts |
 | `BuiltInArtificialIntelligence("BARb")` | an artificial intelligence of the game |
 | `Agent()` | the agents of the reinforcement learning environment, played from Python (any number of teams: several for self-play) |
 
