@@ -7,12 +7,11 @@ alliance: allies, enemies, alliance numbers (0 for its own), visibility and rewa
 The game is divided into three dimensions: resource gathering, production, and combat. The agents play the combat only:
 the income and the factories are the scenario's (production.py).
 
-Units built during the game: each team has maximum_units agents and SPARE_AGENTS more, those of the units placed first.
-A unit that leaves a factory takes the next agent never used in the episode: the agent appears at that step, with its
-first observation and no reward. An agent whose unit is dead does not come back, one never born is never reported. A
-unit being built is not seen, and the factories are buildings of the observation, played by no agent.
-A unit captured is lost for its agent, as if it had died, and takes a new agent in its new team; a unit for which no
-agent is left is played by none.
+Units built during the game: a unit that leaves a factory is a new agent of its team, named by the next number
+(team0_unit_0, team0_unit_1...), as many as there are units in the episode: possible_agents holds the units placed only.
+The agent appears at that step, with its first observation and no reward. An agent whose unit is dead does not come
+back. A unit being built is not seen, and the factories are buildings of the observation, played by no agent.
+A unit captured is lost for its agent, as if it had died, and is a new agent in its new team.
 
 The interface follows PettingZoo's parallel API (reset, step, close, one dictionary entry per agent) without
 depending on it, so any reinforcement learning library can wrap it.
@@ -161,8 +160,6 @@ CONNECTION_TIMEOUT_SECONDS = 300
 # close(): how long the engine is given to end after a "quit" before it is killed.
 QUIT_DELAY_SECONDS = 2
 
-# Agents of a team with factories beyond its maximum_units, which only limits its factories: for the units it captures.
-SPARE_AGENTS = 20
 # In the place of its unit's number, for an agent that lost its unit: the number of no unit.
 NO_UNIT = -1
 
@@ -980,19 +977,17 @@ class ReinforcementLearningEnvironment:
         self._reader = None
         game = self.configuration.game
         scenario = game.scenario
-        # One agent per unit of every team the agents play, "team<t>_unit_<k>": the units placed, then those built.
+        # One agent per unit of every team the agents play, "team<t>_unit_<k>": the units placed; those built during an
+        # episode take the next numbers (_born).
         self.possible_agents: list[str] = []
         self.agent_teams: list[int] = []
         # The unit of each agent (its name in the game); of an episode, for the agents of the units built.
         self._placed_unit_names: dict[str, str] = {}
         for team_index in game.agent_teams:
             names = [name for name, count in (scenario.teams[team_index].units or {}).items() for _ in range(count)]
-            number = scenario.maximum_team_units(team_index)
-            if scenario.teams[team_index].factories:
-                number += SPARE_AGENTS
-            agents = [f"team{team_index}_unit_{rank}" for rank in range(number)]
+            agents = [f"team{team_index}_unit_{rank}" for rank in range(len(names))]
             self.possible_agents += agents
-            self._placed_unit_names.update(zip(agents, names))  # noqa: B905  (the others are not born)
+            self._placed_unit_names.update(zip(agents, names, strict=True))
             self.agent_teams += [team_index] * len(agents)
         self._agent_unit_names = dict(self._placed_unit_names)
         self._team_of = dict(zip(self.possible_agents, self.agent_teams, strict=True))
@@ -1036,7 +1031,7 @@ class ReinforcementLearningEnvironment:
     def _teams_of(self, allyteam: int) -> set[int]:
         return {team for team, other in enumerate(self._allyteams) if other == allyteam}
 
-    def _allyteam_of(self, agent: str) -> int:
+    def allyteam_of(self, agent: str) -> int:
         return self._allyteams[self._team_of[agent]]
 
     # --- Engine connection --------------------------------------------------------------------------------------
@@ -1192,7 +1187,7 @@ class ReinforcementLearningEnvironment:
             for allyteam in {self._allyteams[team] for team in self.agent_teams}
         }
         asked = set(agents)
-        agents = [agent for agent in self.possible_agents if agent in asked]
+        agents = [agent for agent in self._agent_unit_ids if agent in asked]
         encoded = encode_observations(
             raw,
             [
@@ -1209,7 +1204,7 @@ class ReinforcementLearningEnvironment:
         )
         observations = {}
         for agent, observation in zip(agents, encoded, strict=True):
-            observation["terrain"] = terrains[self._allyteam_of(agent)]
+            observation["terrain"] = terrains[self.allyteam_of(agent)]
             observations[agent] = observation
         return observations
 
@@ -1277,12 +1272,12 @@ class ReinforcementLearningEnvironment:
             )
         self._previous = raw
         self.agents = list(self._agent_unit_ids)
-        infos = {agent: self._information(raw, self._allyteam_of(agent)) for agent in self.agents}
+        infos = {agent: self._information(raw, self.allyteam_of(agent)) for agent in self.agents}
         return self._observations(raw, self.agents), infos
 
     def _born(self, raw: dict) -> list[str]:
-        """The agents of the units that left the factories, or were captured, since the last decision: the next ones never
-        used in the episode, in the order of the unit numbers."""
+        """The agents of the units that left the factories, or were captured, since the last decision: the next numbers
+        of their team, in the order of the unit numbers."""
         if not self._factories:
             return []
         known = set(self._agent_unit_ids.values())
@@ -1293,8 +1288,7 @@ class ReinforcementLearningEnvironment:
                 continue
             rank = sum(self._team_of[agent] == team for agent in self._agent_unit_ids)
             agent = f"team{team}_unit_{rank}"
-            if agent not in self._team_of:
-                continue  # no agent left
+            self._team_of[agent] = team
             self._agent_unit_ids[agent] = unit["id"]
             self._agent_unit_names[agent] = unit["unit"]
             born.append(agent)
@@ -1356,9 +1350,9 @@ class ReinforcementLearningEnvironment:
         reporting = present if over else playing
 
         observations = self._observations(raw, reporting)
-        rewards = {agent: rewards_by_allyteam[self._allyteam_of(agent)] for agent in present}
+        rewards = {agent: rewards_by_allyteam[self.allyteam_of(agent)] for agent in present}
         terminations = dict.fromkeys(present, terminated)
         truncations = dict.fromkeys(present, time_over and not terminated)
-        infos = {agent: self._information(raw, self._allyteam_of(agent)) for agent in reporting}
+        infos = {agent: self._information(raw, self.allyteam_of(agent)) for agent in reporting}
         self.agents = playing
         return observations, rewards, terminations, truncations, infos

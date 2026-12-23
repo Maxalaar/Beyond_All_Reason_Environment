@@ -121,13 +121,15 @@ so the environment must match its interface (to confirm).
 - Factories (agreed 2026-12-22; scenarios/combined_arms_commander_factories.py): the user sees the game as three parts
   (extraction, production, combat) and trains the combat first. TeamConfiguration.factories (production.py: the
   game's own factories, RepeatQueue for now, later BARb or a learnt policy), income (Income, visible in the scenario:
-  it sets the pace, the factories building 5 times faster than the game's), maximum_units (in a whole game);
+  it sets the pace, the factories building 5 times faster than the game's), maximum_units (alive at once);
   ScenarioConfiguration.random_bases draws one base per team (any placement, any number of teams). The gadget
   reinforcement_learning_production.lua runs them. Pawns come from the Bot Lab, Stouts and Shellshockers from the
   Vehicle Plant. 
-  In the environment (2026-12-22), a unit out of a factory takes the next agent of its team never used in the episode
-  (maximum_units + SPARE_AGENTS agents per team); beyond them, a unit is played by none, without an error (the user's
-  choice: maximum_units only limits the factories). A captured unit changes agent (never seen in ~500 games). A unit
+  In the environment, a unit out of a factory is a new agent, named by the next number (team0_unit_57), without an end:
+  RLlib refuses that an agent terminated comes back, and only needs the agents placed in possible_agents.
+  maximum_units is the units alive at once, as the game's own limit (the user's choice, 2026-12-23): it was the units
+  of a whole game, dead ones too, and the factories stopped after ~3.8 minutes, in more than half of the games of the
+  first training (factories, version_0). A captured unit changes agent (never seen in ~500 games). A unit
   that was dying at a reset stays listed for a few seconds: ignored (_leftovers), it took an agent before.
   AttackNearest(move_commander=False) (True by default): otherwise it sends its commander to the front and games last ~40 s.
   No starting army, bases at least 1300 elmos apart (the user's choice): AttackNearest against itself, 120 games:

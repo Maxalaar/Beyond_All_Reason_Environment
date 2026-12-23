@@ -20,7 +20,6 @@ from beyond_all_reason_environment import (
 )
 from beyond_all_reason_environment.match import run_match
 from beyond_all_reason_environment.reinforcement_learning_environment import (
-    SPARE_AGENTS,
     ReinforcementLearningEnvironment,
     merge_commands,
     team_reward,
@@ -78,9 +77,9 @@ def test_three_teams_have_their_bases_too():
 def test_the_production_reaches_the_gadget():
     match = RunConfiguration(name="test", game=GameConfiguration(scenario, [AttackNearest(), AttackNearest()]))
     option = match.match_configuration(0).extra_mod_options["reinforcement_learning_production"]
-    # The commander placed, of 100 units: 99 to build; AttackNearest's states: fire at will, manoeuvre.
+    # 100 units alive at once and the 2 factories; AttackNearest's states: fire at will, manoeuvre.
     assert option.split("/") == [
-        f"{team},40,800,99,2,1|armlab,5,armpw|armvp,5,armstump,armstump,armart" for team in (0, 1)
+        f"{team},40,800,102,2,1|armlab,5,armpw|armvp,5,armstump,armstump,armart" for team in (0, 1)
     ]
     assert ";" not in option
 
@@ -116,13 +115,23 @@ def test_what_cannot_work_is_refused(build):
 
 @pytest.mark.engine
 def test_the_factories_build_until_the_limit(tmp_path):
-    # Nobody attacks: the only limit is the number of units (the commander and 9 built; the factories are counted too).
+    # Nobody attacks: the only limit is the units alive at once (10 and the 2 factories; one more when both ask at once).
     teams = [replace(team, maximum_units=10) for team in scenario.teams]
     game = GameConfiguration(
         replace(scenario, teams=teams, maximum_game_minutes=0.75), [AttackNearest(interval_seconds=600.0)] * 2
     )
     result = run_match(RunConfiguration(name="test", game=game).match_configuration(0), tmp_path / "match")
-    assert [statistics["unitsProduced"] for statistics in result.team_statistics] == [12, 12]
+    assert all(statistics["unitsProduced"] in (12, 13) for statistics in result.team_statistics)
+
+
+@pytest.mark.engine
+def test_the_factories_go_on_once_units_are_dead(tmp_path):
+    teams = [replace(team, maximum_units=10) for team in scenario.teams]
+    game = GameConfiguration(
+        replace(scenario, teams=teams, maximum_game_minutes=3.0), [AttackNearest(move_commander=False)] * 2
+    )
+    result = run_match(RunConfiguration(name="test", game=game).match_configuration(0), tmp_path / "match")
+    assert all(statistics["unitsProduced"] > 20 for statistics in result.team_statistics)
 
 
 def entity(identifier: int, team: int, name: str) -> dict:
@@ -145,7 +154,7 @@ def test_the_lists_hold_the_units_built_and_the_factories():
 
 def test_a_unit_that_leaves_a_factory_is_an_agent_never_used_before(monkeypatch):
     environment = ReinforcementLearningEnvironment(agents_configuration(scenario))
-    assert len(environment.possible_agents) == 2 * (100 + SPARE_AGENTS)
+    assert environment.possible_agents == ["team0_unit_0", "team1_unit_0"]
     placed = [entity(1, 0, "armcom"), entity(2, 0, "armlab"), entity(3, 1, "armcom"), entity(4, 1, "armlab")]
     environment._agent_unit_ids = {"team0_unit_0": 1, "team1_unit_0": 3}
     environment.agents = list(environment._agent_unit_ids)
@@ -228,12 +237,12 @@ def test_a_unit_of_the_previous_episode_still_dying_is_no_agent(monkeypatch):
     assert "team1_unit_1" in observations
 
 
-def test_units_beyond_the_agents_are_played_by_none(monkeypatch):
+def test_the_agents_go_on_with_the_next_numbers(monkeypatch):
     environment, entities = _started(monkeypatch)
-    many = [*entities, *(entity(100 + index, 0, "armpw") for index in range(150))]
-    for _ in range(2):
-        observations, *_ = _step(environment, many, monkeypatch)
-        assert len(environment.agents) == len(observations) == 100 + SPARE_AGENTS + 1
+    many = [*entities, *(entity(100 + index, 0, "armpw") for index in range(400))]
+    observations, *_ = _step(environment, many, monkeypatch)
+    assert set(observations) == {*(f"team0_unit_{rank}" for rank in range(402)), "team1_unit_0"}
+    assert environment.observation_space("team0_unit_401").contains(observations["team0_unit_401"])
 
 
 def test_a_unit_built_does_not_hide_a_kill():
@@ -258,7 +267,7 @@ def test_agents_are_born_in_each_episode():
             # The second one is cut while its factories build; the third must start from nothing all the same.
             observations, _ = environment.reset(seed=episode)
             assert set(environment.agents) == {"team0_unit_0", "team1_unit_0"}
-            seen, steps = set(environment.agents), 0
+            seen, steps, most = set(environment.agents), 0, 0
             while environment.agents and not (episode == 1 and steps == 12):
                 for agent in environment.agents:
                     # Its own factories, and the enemy's.
@@ -270,8 +279,10 @@ def test_agents_are_born_in_each_episode():
                 }
                 observations, *_ = environment.step(actions)
                 seen |= set(observations)
+                most = max(most, *(sum(a.startswith(team) for a in environment.agents) for team in ("team0_", "team1_")))
                 steps += 1
             if episode != 1:
-                assert len(seen) == 2 * limit  # every one of the limit
+                assert len(seen) >= 2 * limit  # the limit, and those that replace the dead
             else:
                 assert 2 < len(seen) < 2 * limit
+            assert most <= limit + 1

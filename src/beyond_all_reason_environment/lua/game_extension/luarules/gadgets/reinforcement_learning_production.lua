@@ -1,6 +1,6 @@
 -- Synced: the production of units during the game (production.py). The mod option reinforcement_learning_production
 -- lists, team after team, separated by "/":
---   "<team>,<metal per second>,<energy per second>,<units to build at most, or -1>,<fire state>,<move state>
+--   "<team>,<metal per second>,<energy per second>,<units alive at once, or -1>,<fire state>,<move state>
 --    |<factory>,<build speed>,<unit>,<unit>...|<factory>,..."
 -- Each factory of the team builds its units over and over (its own queue, on repeat); the team is given its income
 -- every second; the units built get the states of the team's placed units (-1 keeps the unit's default).
@@ -22,8 +22,7 @@ local FRAMES_PER_SECOND = 30
 -- What a team can keep in store, in seconds of its income: an income the factories cannot spend is lost beyond it.
 local STORAGE_SECONDS = 30
 
-local teams = {}         -- team -> { metal, energy, limit, fireState, moveState, queues = { factory unitDefID -> { unitDefID, ..., buildSpeed } }, built, allowed = { factory unitID -> true },
---          empty (its store is to be emptied) }
+local teams = {}         -- team -> { metal, energy, limit, fireState, moveState, queues = { factory unitDefID -> { unitDefID, ..., buildSpeed } }, empty (its store is to be emptied) }
 local newFactories = {}  -- factory unitID -> true: placed, their queue not given yet
 
 local function split(text, separator)
@@ -49,7 +48,7 @@ function gadget:Initialize()
 		local team = {
 			metal = tonumber(values[2]), energy = tonumber(values[3]), limit = tonumber(values[4]),
 			fireState = tonumber(values[5]), moveState = tonumber(values[6]),
-			queues = {}, built = 0, allowed = {}, empty = true,
+			queues = {}, empty = true,
 		}
 		for index = 2, #fields do
 			local names = split(fields[index], ",")
@@ -67,13 +66,12 @@ function gadget:Initialize()
 	end
 end
 
--- A new episode (reinforcement_learning_scenario.lua, before it places the new factories): nothing built, nothing in
--- store. The factories of before are destroyed with their queues.
+-- A new episode (reinforcement_learning_scenario.lua, before it places the new factories): nothing in store. The factories of before are destroyed with their queues.
 GG.ReinforcementLearningProduction = {
 	reset = function()
 		newFactories = {}
 		for _, team in pairs(teams) do
-			team.built, team.allowed, team.empty = 0, {}, true
+			team.empty = true
 		end
 	end,
 }
@@ -121,35 +119,16 @@ local function isRunFactory(unitDefID, teamID)
 	return teams[teamID] ~= nil and teams[teamID].queues[unitDefID] ~= nil
 end
 
--- A unit started by one of the factories; not past the team's limit. The engine asks, then opens the factory, and only
--- then creates the unit: a factory allowed keeps its place meanwhile, or another one would take it too.
+-- The limit of the game's own option maxunits, for each team: the units alive at once, those being built and the
+-- factories included. A factory waits at the limit (its order is kept) and goes on once a unit is dead. Two factories
+-- asking at the same time can pass it by one. Not the engine's own limit: it is the same for every team, and stops a
+-- reset, which creates the new units before the old ones are gone.
 function gadget:AllowUnitCreation(unitDefID, builderID, builderTeam)
 	local team = teams[builderTeam]
 	if team and team.limit >= 0 and builderID and isRunFactory(Spring.GetUnitDefID(builderID), builderTeam) then
-		local others = 0
-		for factoryID in pairs(team.allowed) do
-			if factoryID ~= builderID then
-				others = others + 1
-			end
-		end
-		local allowed = team.built + others < team.limit
-		team.allowed[builderID] = allowed or nil
-		return allowed
+		return Spring.GetTeamUnitCount(builderTeam) < team.limit, false
 	end
 	return true
-end
-
-function gadget:UnitCreated(unitID, unitDefID, teamID, builderID)
-	if builderID and isRunFactory(Spring.GetUnitDefID(builderID), teamID) then
-		teams[teamID].built = teams[teamID].built + 1
-		teams[teamID].allowed[builderID] = nil
-	end
-end
-
-function gadget:UnitDestroyed(unitID, unitDefID, teamID)
-	if teams[teamID] then
-		teams[teamID].allowed[unitID] = nil
-	end
 end
 
 function gadget:UnitFinished(unitID, unitDefID, teamID)

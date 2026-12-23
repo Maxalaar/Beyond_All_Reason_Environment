@@ -4,7 +4,8 @@ arrive during the whole game, from a base placed at random; the game ends when a
 Both sides: a commander and no army (as in the real game, every unit comes from a factory), a Bot Lab that builds
 Pawns and a Vehicle Plant that builds two Stouts, then a Shellshocker, over and over, paid by the same income
 (production.py). The factories build 5 times faster than the game's, so that the income sets the pace. 100 units at
-most per side in a game. Flat map of 2048×2048 elmos, 8 game-minutes. The bases are at least 1300 elmos apart, in any
+most per side at once, as the game's own limit: never reached by the policies so far (74), so the factories go on during
+the whole game. Flat map of 2048×2048 elmos, 8 game-minutes. The bases are at least 1300 elmos apart, in any
 direction: side by side, one above the other, in diagonal.
 
 Why: in combined_arms_commander_large_arena everything is decided in one clash (57 units per side, ~18 left after 40

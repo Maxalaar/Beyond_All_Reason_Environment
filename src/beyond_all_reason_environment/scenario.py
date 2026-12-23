@@ -87,7 +87,7 @@ class TeamConfiguration:
     # AutoColorPicker, which can change from a game to the next).
     color: tuple[int, int, int] | None = None
     # Factories placed with the units (production.py), the resources they spend, and how many units the team can have
-    # in a whole game, its placed units included and the dead ones too (None: no limit): then its factories stop.
+    # alive at once, its factories apart, as the game's own limit (None: no limit): its factories wait until one dies.
     factories: list[Factory] = field(default_factory=list)
     income: Income | None = None
     maximum_units: int | None = None
@@ -185,15 +185,15 @@ class ScenarioConfiguration:
         return sum(maximum_count(count) for count in (self.teams[team_index].units or {}).values())
 
     def units_per_allyteam(self) -> list[int]:
-        """Number of units each alliance can have, buildings apart: those placed (the maximum when it is drawn for each
-        game), or maximum_units for a team whose factories build others."""
+        """Number of units each alliance can have alive at once, buildings apart: those placed (the maximum when it is
+        drawn for each game), or maximum_units for a team whose factories build others."""
         counts = [0] * self.number_of_allyteams
         for index, allyteam in enumerate(self.allyteams):
             counts[allyteam] += self.maximum_team_units(index)
         return counts
 
     def maximum_team_units(self, team_index: int) -> int:
-        """Number of units a team can have in a whole game, the dead ones too, its factories apart."""
+        """Number of units a team can have alive at once, its factories apart."""
         team = self.teams[team_index]
         if team.factories and team.maximum_units is not None:
             return team.maximum_units

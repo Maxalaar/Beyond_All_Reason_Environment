@@ -90,7 +90,7 @@ def production_mod_options(
     game: GameConfiguration, agent_states: tuple[int, int] = (DEFAULT_STATE, DEFAULT_STATE)
 ) -> dict[str, str]:
     """The mod option that makes the gadget run the factories (production.py), a team after the other:
-    "<team>,<metal per second>,<energy per second>,<units its factories may build, or -1>,<fire state>,<move state>
+    "<team>,<metal per second>,<energy per second>,<units alive at once, its factories included, or -1>,<fire state>,<move state>
     |<factory>,<build speed>,<unit>,<unit>...|<factory>,...", separated by "/". The states are those of the units
     built, the same as the placed units' (``agent_states``: the agents')."""
     states = unit_states(game, agent_states)
@@ -98,8 +98,7 @@ def production_mod_options(
     for index, team in enumerate(game.scenario.teams):
         if not team.factories:
             continue
-        placed = game.scenario.placed_units(index)
-        limit = -1 if team.maximum_units is None else team.maximum_units - placed
+        limit = -1 if team.maximum_units is None else team.maximum_units + len(team.factories)
         assert team.income is not None  # checked by TeamConfiguration
         income = (team.income.metal_per_second, team.income.energy_per_second)
         fields = [index, *income, limit, *states[2 * index : 2 * index + 2]]

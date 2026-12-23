@@ -174,7 +174,7 @@ class ReinforcementLearningEnvironmentConfiguration:
             )
         for team in scenario.teams:
             if team.factories and team.maximum_units is None:
-                raise ValueError("the environment needs maximum_units with factories: the number of agents is fixed")
+                raise ValueError("the environment needs maximum_units with factories: it sizes the lists of the observation")
             if team.factories and not scenario.commander_death_ends_game:
                 raise ValueError(
                     "the environment needs commander_death_ends_game with factories: a side whose units are all dead "
