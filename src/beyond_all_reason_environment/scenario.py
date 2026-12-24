@@ -129,8 +129,9 @@ class ScenarioConfiguration:
     # (width, height) in map squares (multiples of 128): map_name is then a flat map generated with this size
     # the first time it is needed, if game_data/maps/ does not have it yet.
     flat_map_squares: tuple[int, int] | None = None
-    # Game time limit: of a game, or of an episode of the reinforcement learning environment.
-    maximum_game_minutes: float = 60.0
+    # Game time limit: of a game, or of an episode of the reinforcement learning environment. There, (shortest, longest)
+    # draws it for each episode; the games of run.py take the longest.
+    maximum_game_minutes: float | tuple[float, float] = 60.0
     # Every alliance sees the whole map. The reinforcement learning environment needs it: the engine drops attack
     # orders on units the team does not see.
     full_vision: bool = False
@@ -147,6 +148,10 @@ class ScenarioConfiguration:
             raise ValueError("random_bases needs a flat map of a known size (flat_map_squares)")
         if self.random_bases is not None and any(team.units is None for team in self.teams):
             raise ValueError("random_bases needs placed units (units) in every team")
+        if isinstance(self.maximum_game_minutes, tuple) and not (
+            0 < self.maximum_game_minutes[0] <= self.maximum_game_minutes[1]
+        ):
+            raise ValueError(f"maximum_game_minutes must be (shortest, longest), not {self.maximum_game_minutes}")
         if len(set(self.allyteams)) < 2:
             raise ValueError("a scenario requires at least 2 alliances")
         if not self.map_name:
@@ -226,8 +231,20 @@ class ScenarioConfiguration:
         return SpawnZone(x_minimum, x_maximum, SPAWN_MARGIN, 1 - SPAWN_MARGIN)
 
     @property
+    def longest_game_minutes(self) -> float:
+        minutes = self.maximum_game_minutes
+        return minutes[1] if isinstance(minutes, tuple) else minutes
+
+    @property
     def maximum_game_frames(self) -> int:
-        return int(self.maximum_game_minutes * 60 * FRAMES_PER_SECOND)
+        """The time limit, the longest one when it is drawn for each game."""
+        return int(self.longest_game_minutes * 60 * FRAMES_PER_SECOND)
+
+    def draw_maximum_game_frames(self, random: np.random.Generator) -> int:
+        """The time limit of one game."""
+        if not isinstance(self.maximum_game_minutes, tuple):
+            return self.maximum_game_frames
+        return int(random.uniform(*self.maximum_game_minutes) * 60 * FRAMES_PER_SECOND)
 
 
 def maximum_count(count: int | tuple[int, int]) -> int:

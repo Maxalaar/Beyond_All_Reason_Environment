@@ -20,8 +20,8 @@ Observation of an agent (dictionary of float32 arrays), described here for versi
 (ObservationConfiguration.version) chooses the features; a version never changes once a policy was trained on it
 (tests/test_observation_versions.py). Each team of agents sees with its own ObservationConfiguration
 (Agent(observation=...), else the environment's): a policy plays with the observation it was trained on.
-Version 3 (under construction) renames the keys, actor_* and critic_* (context, command_mask and terrain shared),
-gives each enemy alliance its own lists and adds the counts: see _groups and _shapes.
+Version 3 renames the keys, actor_* and critic_* (context, command_mask and terrain shared), gives each enemy alliance
+its own lists and adds the counts: see _groups and _shapes. Version 4 adds the length of the game to the context.
     Hierarchical structure: three levels of attention.
     Level 1 — per entity: chassis (static) + state (dynamic) + weapons → entity token.
     Level 2 — per category: entity tokens → category token (5 categories).
@@ -220,6 +220,12 @@ CONTEXT_FEATURES = [
     "episode_time_fraction",
     "decision_interval_ratio",
 ]
+# Version 4: the length of the game, the scale of episode_time_fraction.
+DURATION_FEATURES = ["game_duration_ten_minutes"]
+
+
+def context_feature_names(observation: ObservationConfiguration) -> list[str]:
+    return [*CONTEXT_FEATURES, *(DURATION_FEATURES if observation.version >= 4 else [])]
 
 
 def chassis_feature_names(observation: ObservationConfiguration) -> list[str]:
@@ -375,14 +381,21 @@ def _context_features(
     frames_since_previous_decision: int,
     configuration: ReinforcementLearningEnvironmentConfiguration,
     map_size: tuple[float, float],
+    observation: ObservationConfiguration | None = None,
+    maximum_game_frames: int | None = None,
 ) -> list[float]:
+    """``observation``: what the agent sees (default: the environment's); ``maximum_game_frames``: the time limit of this
+    game (default: the scenario's)."""
+    observation = observation or configuration.observation
+    maximum_game_frames = maximum_game_frames or configuration.game.scenario.maximum_game_frames
     size_x, size_z = map_size
     return [
         size_x / 1000,
         size_z / 1000,
         size_x / size_z,
-        episode_frame / configuration.game.scenario.maximum_game_frames,
+        episode_frame / maximum_game_frames,
         frames_since_previous_decision / configuration.action.decision_interval_frames,
+        *([maximum_game_frames / (10 * 60 * FRAMES_PER_SECOND)] if observation.version >= 4 else []),
     ]
 
 
@@ -476,7 +489,7 @@ def _shapes(observation: ObservationConfiguration, n_allyteams: int) -> dict[str
 
     actor = [group for group in groups if not _is_critic(group)]
     add_lists(actor)
-    shapes["context"] = (len(CONTEXT_FEATURES),)
+    shapes["context"] = (len(context_feature_names(observation)),)
     shapes["command_mask"] = (len(COMMANDS),)
     add_lists([group for group in groups if group not in actor])
     if observation.version >= 3:
@@ -655,7 +668,12 @@ class _DecisionTables:
             observer_type, seeing, configuration
         )
         observation["context"][:] = _context_features(
-            self.raw["episode_frame"], self.raw.get("frames_since_previous_decision", 0), configuration, self.map_size
+            self.raw["episode_frame"],
+            self.raw.get("frames_since_previous_decision", 0),
+            configuration,
+            self.map_size,
+            seeing,
+            self.raw.get("maximum_game_frames"),
         )
 
         size_x, size_z = self.map_size
@@ -1019,6 +1037,8 @@ class ReinforcementLearningEnvironment:
         self._agent_unit_ids: dict[str, int] = {}
         self._leftovers: set[int] = set()  # units of the previous episode still listed
         self._previous: dict | None = None
+        # Of the episode: drawn at each reset when the scenario gives a range.
+        self._maximum_game_frames = game.scenario.maximum_game_frames
         # Alliance -> (initial enemy health, initial ally health, initial number of enemies).
         self._initial: dict[int, tuple[float, float, int]] = {}
 
@@ -1168,6 +1188,7 @@ class ReinforcementLearningEnvironment:
 
     def _receive_observation(self) -> dict:
         raw = self._receive()
+        raw["maximum_game_frames"] = self._maximum_game_frames
         merge_commands(raw)
         return raw
 
@@ -1240,6 +1261,7 @@ class ReinforcementLearningEnvironment:
             configuration.game, (configuration.action.agent_fire_state, configuration.action.agent_move_state)
         )
         spawns = spawn_positions(configuration.game.scenario, self._random)
+        self._maximum_game_frames = configuration.game.scenario.draw_maximum_game_frames(self._random)
         self._send({"type": "reset", "episode": self._episode, "spawns": spawns, "states": states})
         raw = self._receive_observation()
         spawned = [int(identifier) for identifier in str(raw["spawned_units"]).split(",") if identifier]
@@ -1333,7 +1355,7 @@ class ReinforcementLearningEnvironment:
         scenario = self.configuration.game.scenario
         alliances = set(self._allyteams)
         episode_over = sum(not side_defeated(raw["units"], self._teams_of(a), scenario) for a in alliances) <= 1
-        time_over = raw["episode_frame"] >= self.configuration.game.scenario.maximum_game_frames
+        time_over = raw["episode_frame"] >= self._maximum_game_frames
 
         still_playing = []
         for agent in self.agents:
@@ -1342,7 +1364,7 @@ class ReinforcementLearningEnvironment:
             else:  # dead or captured; its number may come back, on another unit or in its team
                 self._agent_unit_ids[agent] = NO_UNIT
         # No agent left to decide also ends it, even if scripted alliances could fight on.
-        terminated = episode_over or not still_playing
+        terminated = episode_over or not still_playing or (time_over and self.configuration.time_limit_ends_game)
         over = terminated or time_over
         # The agents already there, dead or not: one born now has no reward, and is not born when the episode ends.
         present = list(self._agent_unit_ids)

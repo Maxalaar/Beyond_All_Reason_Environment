@@ -12,6 +12,7 @@ from beyond_all_reason_environment.game import GameConfiguration
 from beyond_all_reason_environment.reinforcement_learning_environment import (
     ReinforcementLearningEnvironment,
     chassis_feature_names,
+    context_feature_names,
     critic_state_feature_names,
     encode_observation,
     state_feature_names,
@@ -340,3 +341,37 @@ def test_version_3_gives_what_it_always_gave():
         assert np.array_equal(values, frozen[key]), key
         assert space[key].shape == values.shape, key
     assert space["terrain"].shape == tuple(frozen["terrain_shape"])
+
+
+def test_version_4_is_version_3_and_the_length_of_the_game():
+    version_3 = commander_arena(commander_death_ends_game=True)
+    version_4 = replace(version_3, observation=replace(version_3.observation, version=4))
+    # This game lasts 6 minutes, whatever the longest of the scenario.
+    raw = {**RAW_WITH_COMMANDERS, "maximum_game_frames": 6 * 60 * 30}
+    third = encode_observation(raw, OBSERVER, "armpw", version_3, MAP_SIZE)
+    fourth = encode_observation(raw, OBSERVER, "armpw", version_4, MAP_SIZE)
+    assert set(third) == set(fourth)
+    for key, values in third.items():
+        assert np.array_equal(fourth[key][:5] if key == "context" else fourth[key], values), key
+    names = context_feature_names(version_4.observation)
+    context = dict(zip(names, fourth["context"].tolist(), strict=True))
+    assert names[:-1] == context_feature_names(version_3.observation)
+    assert context["game_duration_ten_minutes"] == pytest.approx(0.6)
+    assert context["episode_time_fraction"] == pytest.approx(RAW["episode_frame"] / (6 * 60 * 30))
+    space = ReinforcementLearningEnvironment(version_4).observation_space("team0_unit_0")
+    assert all(space[key].shape == values.shape for key, values in fourth.items())
+
+
+# The observation of version 4 on RAW_WITH_COMMANDERS in commander_arena(True), made on 2026-12-24. Never to be made
+# again: a difference is a change of version 4, which the policies trained on it would not survive.
+VERSION_4 = Path(__file__).parent / "data" / "observation_version_4.npz"
+
+
+def test_version_4_gives_what_it_always_gave():
+    frozen = np.load(VERSION_4)
+    base = commander_arena(commander_death_ends_game=True)
+    configuration = replace(base, observation=replace(base.observation, version=4))
+    observation = encode_observation(RAW_WITH_COMMANDERS, OBSERVER, "armpw", configuration, MAP_SIZE)
+    assert set(observation) == set(frozen.files)
+    for key, values in observation.items():
+        assert np.array_equal(values, frozen[key]), key

@@ -456,6 +456,35 @@ def test_a_whole_team_wins_or_loses_together_also_its_dead_units(monkeypatch):
         assert reward == (terminal_only.victory if agent.startswith("team0") else terminal_only.defeat)
 
 
+@pytest.mark.parametrize("ends", [False, True])
+def test_the_time_limit_cuts_the_game_or_ends_it(ends, monkeypatch):
+    terminal_only = RewardWeights(damage_dealt=0.0, damage_received=0.0, kill=0.0, victory=1.0, defeat=-1.0)
+    configuration = replace(environment_configuration(), rewards=terminal_only, time_limit_ends_game=ends)
+    environment = ReinforcementLearningEnvironment(configuration)
+    identifiers = {agent: 1 + rank for rank, agent in enumerate(environment.possible_agents)}
+    units = [unit(number, int(agent[4]), 0.5, 0.5) for agent, number in identifiers.items()]
+    # An enemy each game needs, whoever plays it.
+    units += [unit(1000 + team, team, 0.9, 0.5) for team in range(len(configuration.game.scenario.teams))]
+    start = raw_observation(units)
+    end = {**raw_observation(units), "episode_frame": 900}
+    environment = _environment_at_step(configuration, start, identifiers, monkeypatch, end)
+    environment._maximum_game_frames = 900  # this game's, shorter than the scenario's
+    _, rewards, terminations, truncations, _ = environment.step({})
+    assert environment.agents == [] and not any(rewards.values())
+    assert set(terminations.values()) == {ends} and set(truncations.values()) == {not ends}
+
+
+def test_the_time_limit_is_drawn_for_each_game():
+    drawn = replace(one_versus_one, maximum_game_minutes=(6.0, 12.0))
+    random = np.random.default_rng(0)
+    frames = [drawn.draw_maximum_game_frames(random) for _ in range(500)]
+    assert 6 * 1800 <= min(frames) < 6.2 * 1800 and 11.8 * 1800 < max(frames) <= 12 * 1800
+    assert drawn.maximum_game_frames == 12 * 1800
+    assert replace(drawn, maximum_game_minutes=2.0).draw_maximum_game_frames(random) == 3600
+    with pytest.raises(ValueError, match="shortest, longest"):
+        replace(drawn, maximum_game_minutes=(12.0, 6.0))
+
+
 def test_the_defeat_is_paid_once_to_an_alliance_out_of_a_game_that_goes_on():
     terminal_only = RewardWeights(damage_dealt=0.0, damage_received=0.0, kill=0.0)
     configuration = environment_configuration(rewards=terminal_only)

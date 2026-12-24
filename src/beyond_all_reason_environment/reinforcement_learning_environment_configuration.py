@@ -30,7 +30,7 @@ COMMANDS = ("continue", "move", "fight", "attack", "stop")
 # The versions of the observation, the features each one gives (reinforcement_learning_environment.py). A version
 # never changes once a policy was trained on it: a new feature makes a new version, and the policies of the old ones
 # still play.
-OBSERVATION_VERSIONS = (1, 2, 3)
+OBSERVATION_VERSIONS = (1, 2, 3, 4)
 
 
 @dataclass
@@ -45,7 +45,9 @@ class ObservationConfiguration:
     # and what a unit is (aircraft, ship, hovercraft, submarine, amphibious) and what each weapon can hit (air,
     # surface, under water), from the game's own categories. 3 (2026-11-28, frozen by tests/data/observation_version_3.npz):
     # version 2 and whether a unit is vital (is_vital), without allyteam_id_normalized, the counts of every list, each
-    # enemy alliance in its own lists, the keys named actor_* and critic_*, the critic seen from no unit.
+    # enemy alliance in its own lists, the keys named actor_* and critic_*, the critic seen from no unit. 4 (2026-12-24,
+    # frozen by tests/data/observation_version_4.npz): version 3 and the length of the game (its time limit) at the end
+    # of the context, the scale of episode_time_fraction, as the map's size is that of the positions.
     version: int = 1
     # Actor observation: units of the agent's alliance (other than its own), and of the enemy alliances: all of them
     # combined in versions 1 and 2, each enemy alliance in its own lists in version 3.
@@ -158,6 +160,9 @@ class ReinforcementLearningEnvironmentConfiguration:
     action: ActionConfiguration = field(default_factory=ActionConfiguration)
     rewards: RewardWeights = field(default_factory=RewardWeights)
     engine: EngineConfiguration = field(default_factory=EngineConfiguration)
+    # A game that reaches its time limit: False cuts it (truncated: a learning algorithm goes on with the value it
+    # expects from there), True ends it (terminated: a draw is worth the rewards received, 0 with victory and defeat only).
+    time_limit_ends_game: bool = False
 
     def __post_init__(self) -> None:
         scenario = self.game.scenario

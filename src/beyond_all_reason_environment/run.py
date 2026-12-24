@@ -99,7 +99,7 @@ class RunConfiguration:
             game_version=extension_game_name() if uses_game_extension else GAME_VERSION,
             seed=seed,
             speed=self.engine.effective_speed,
-            maximum_game_minutes=scenario.maximum_game_minutes,
+            maximum_game_minutes=scenario.longest_game_minutes,
             record_replay=self.record_replays,
             keep_engine_files=self.keep_engine_files,
             extra_mod_options=game_mod_options(game, seed) if uses_game_extension else {},
@@ -200,8 +200,10 @@ def add_configuration_arguments(parser: argparse.ArgumentParser) -> None:
         options: dict = {"dest": f"override_{name}", "default": None}
         if annotation is bool:
             options["action"] = argparse.BooleanOptionalAction
-        elif annotation in (int, float, str, float | None, str | None):
-            value_type = {float | None: float, str | None: str}.get(annotation, annotation)  # pyright: ignore
+        elif annotation in (int, float, str, float | None, str | None, float | tuple[float, float]):
+            value_type = {float | None: float, str | None: str, float | tuple[float, float]: float}.get(
+                    annotation, annotation
+                )  # pyright: ignore
             options["type"] = value_type
             options["metavar"] = value_type.__name__  # pyright: ignore[reportAttributeAccessIssue]
         elif annotation in (str | list[str], tuple[str, ...]):
